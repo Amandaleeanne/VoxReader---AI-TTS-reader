@@ -12,7 +12,8 @@ import {
 import { ArticleDocument, ParagraphItem, SentenceItem, DocumentMetadataDetails, WordToken, TocItem } from '../types';
 import {
   detectPdfFiguresAndTables,
-  capturePdfFigureCrops,
+  detectPdfMathProblems,
+  capturePdfVisualCrops,
   formatTruthTableRowSpeech,
   PdfLineItem,
 } from './tableDetector';
@@ -21,7 +22,7 @@ import { generateFileHashCode } from './fileHasher';
 // Configure pdfjs worker to a reliable CDN fallback or standard module worker
 if (typeof window !== 'undefined') {
   pdfjsLib.GlobalWorkerOptions.workerSrc =
-    `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version || '4.10.38'}/pdf.worker.min.mjs`;
+    `https://cdn.jsdelivr.net/npm/pdfjs-dist@${pdfjsLib.version || '6.3.289'}/build/pdf.worker.min.mjs`;
 }
 
 export interface ParsedFileResult {
@@ -65,7 +66,7 @@ export function cleanPdfMathSymbols(text: string): string {
     .replace(/þ/g, '+')
     .replace(/\u0002/g, '·')
     .replace(/¨/g, '¯')
-    .replace(/(\w)\s*!\s*(\w)/g, '$1 → $2')
+    .replace(/\b([A-Za-z0-9)])\s+!\s+([A-Za-z0-9(¬~])/g, '$1 → $2')
     .replace(/2\s*\^\s*n\b/g, '2ⁿ')
     .replace(/2\s*n\s+(?=possible\s+tuples)/gi, '2ⁿ ')
     .replace(/\bv\s*_\s*1\b|\bv\s+1\b(?=\s*\.\.\.|\s*\.\s*\.\s*\.)/gi, 'v₁')
@@ -121,6 +122,7 @@ export async function processBinaryFileResponse(data: BinaryFilePayload): Promis
       domain: data.domain,
       sourceUrl: data.url,
       metadataDetails: parsedResult.metadataDetails,
+      tableOfContents: parsedResult.tableOfContents,
       rawContent: parsedResult.content,
     });
   }
@@ -363,7 +365,14 @@ export async function parsePdfFile(file: File): Promise<ParsedFileResult> {
           const isBold = bin.items.some((i) => /bold|black|heavy|semibold/i.test(i.fontName || ''));
           const isItalic = bin.items.some((i) => /italic|oblique/i.test(i.fontName || ''));
           const minX = Math.min(...bin.items.map((i) => (i.transform ? i.transform[4] : 0)));
-          const maxX = Math.max(...bin.items.map((i) => (i.transform ? i.transform[4] : 0) + (i.width || 0)));
+          const maxX = Math.max(
+            ...bin.items.map((i) => {
+              const x = i.transform ? i.transform[4] : 0;
+              const fs = Math.abs((i.transform ? i.transform[3] : 0) || i.height || 10);
+              const estW = i.width && i.width > 0 ? i.width : Math.max(4, (i.str?.length || 1) * fs * 0.55);
+              return x + estW;
+            })
+          );
           const lineWidth = maxX - minX;
           const isCentered =
             lineWidth > 40 &&
@@ -423,17 +432,20 @@ export async function parsePdfFile(file: File): Promise<ParsedFileResult> {
 
         const firstLine = currentParagraphLines[0];
 
-        // Hyphenation repair across lines: e.g. "re-" + "search" -> "research"
+        // Hyphenation repair across lines: e.g. "re-" + "search" -> "research" without mutating source lines
         const repairedLineTexts: string[] = [];
+        let pendingRemainder: string | null = null;
         for (let li = 0; li < currentParagraphLines.length; li++) {
-          let lText = currentParagraphLines[li].text;
-          if (li < currentParagraphLines.length - 1 && /[-]\s*$/.test(lText)) {
+          let lText = pendingRemainder !== null ? pendingRemainder : currentParagraphLines[li].text;
+          pendingRemainder = null;
+
+          if (li < currentParagraphLines.length - 1 && /[a-zA-Z]-\s*$/.test(lText)) {
             const nextL = currentParagraphLines[li + 1].text;
             const nextMatch = nextL.match(/^([a-zA-Z]+)(.*)$/);
             if (nextMatch) {
-              const stem = lText.replace(/[-]\s*$/, '');
+              const stem = lText.replace(/-\s*$/, '');
               repairedLineTexts.push(stem + nextMatch[1]);
-              currentParagraphLines[li + 1].text = nextMatch[2].trim();
+              pendingRemainder = nextMatch[2].trim();
               continue;
             }
           }
@@ -529,10 +541,16 @@ export async function parsePdfFile(file: File): Promise<ParsedFileResult> {
       const pageLeftMargin = regularLines.length > 0 ? Math.min(...regularLines.map((l) => l.minX)) : 40;
       const pageRightMargin = regularLines.length > 0 ? Math.max(...regularLines.map((l) => l.maxX)) : 550;
 
-      // Detect figures and tables on this page
+      // Detect figures, tables, and math problems/equations on this page
       const detectedFiguresAndTables = detectPdfFiguresAndTables(lines);
-      // Capture high-resolution visual crops from the page canvas
-      const figureCrops = await capturePdfFigureCrops(page, detectedFiguresAndTables);
+      const detectedMathProblems = detectPdfMathProblems(lines, detectedFiguresAndTables);
+
+      // Capture high-resolution visual crops from the page canvas in a single efficient pass
+      const { figureCrops, mathCrops } = await capturePdfVisualCrops(
+        page,
+        detectedFiguresAndTables,
+        detectedMathProblems
+      );
 
       for (let i = 0; i < lines.length; i++) {
         // Check if index matches a detected figure or table
@@ -543,6 +561,7 @@ export async function parsePdfFile(file: File): Promise<ParsedFileResult> {
           const cropUrl = figureCrops.get(matched.captionLineIndex);
 
           if (matched.type === 'table' && matched.tableData) {
+            const tblIdx = paragraphCounter++;
             const tblData = matched.tableData;
             const tableSpeech = tblData.rows
               .map((r, rIdx) => formatTruthTableRowSpeech(r, tblData.headers, rIdx))
@@ -551,9 +570,9 @@ export async function parsePdfFile(file: File): Promise<ParsedFileResult> {
             const rowSentences: SentenceItem[] = tblData.rows.map((row, rIdx) => {
               const rowSpeech = formatTruthTableRowSpeech(row, tblData.headers, rIdx);
               return {
-                id: `pdf-tbl-${paragraphCounter}-s-${rIdx}`,
+                id: `pdf-tbl-${tblIdx}-s-${rIdx}`,
                 globalIndex: 0,
-                paragraphIndex: paragraphCounter,
+                paragraphIndex: tblIdx,
                 sentenceIndexInParagraph: rIdx,
                 text: rowSpeech,
                 words: tokenizeWords(rowSpeech),
@@ -561,8 +580,8 @@ export async function parsePdfFile(file: File): Promise<ParsedFileResult> {
             });
 
             allParagraphs.push({
-              id: `pdf-tbl-${paragraphCounter}`,
-              paragraphIndex: paragraphCounter++,
+              id: `pdf-tbl-${tblIdx}`,
+              paragraphIndex: tblIdx,
               sentences: rowSentences,
               rawText: tableSpeech,
               blockType: 'table',
@@ -579,15 +598,16 @@ export async function parsePdfFile(file: File): Promise<ParsedFileResult> {
             extractedTextParts.push(tableSpeech);
           } else {
             // Figure block (diagram, circuit schematic, screenshot, illustration)
+            const figIdx = paragraphCounter++;
             const figSentenceText = matched.captionText;
             allParagraphs.push({
-              id: `pdf-fig-${paragraphCounter}`,
-              paragraphIndex: paragraphCounter++,
+              id: `pdf-fig-${figIdx}`,
+              paragraphIndex: figIdx,
               sentences: [
                 {
-                  id: `pdf-fig-${paragraphCounter}-s-0`,
+                  id: `pdf-fig-${figIdx}-s-0`,
                   globalIndex: 0,
-                  paragraphIndex: paragraphCounter,
+                  paragraphIndex: figIdx,
                   sentenceIndexInParagraph: 0,
                   text: figSentenceText,
                   words: tokenizeWords(figSentenceText),
@@ -606,6 +626,48 @@ export async function parsePdfFile(file: File): Promise<ParsedFileResult> {
           }
 
           i = matched.lineIndexEnd - 1;
+          continue;
+        }
+
+        // Check if index matches a detected math problem or standalone formula
+        const matchedMath = detectedMathProblems.find((m) => m.lineIndexStart === i);
+        if (matchedMath) {
+          flushParagraph();
+
+          const mathIdx = paragraphCounter++;
+          const mathCropUrl = mathCrops.get(matchedMath.lineIndexStart);
+          const mathSpeech = matchedMath.spokenText || matchedMath.rawText;
+
+          allParagraphs.push({
+            id: `pdf-math-${mathIdx}`,
+            paragraphIndex: mathIdx,
+            sentences: [
+              {
+                id: `pdf-math-${mathIdx}-s-0`,
+                globalIndex: 0,
+                paragraphIndex: mathIdx,
+                sentenceIndexInParagraph: 0,
+                text: mathSpeech,
+                words: tokenizeWords(mathSpeech),
+              },
+            ],
+            rawText: matchedMath.rawText,
+            blockType: 'math',
+            mathData: {
+              rawLatex: matchedMath.latex || matchedMath.rawText,
+              displayMode: true,
+              spokenText: mathSpeech,
+              imageUrl: mathCropUrl,
+              title: matchedMath.title,
+              problemNumber: matchedMath.problemNumber,
+              problemText: matchedMath.rawText,
+            },
+            imageUrl: mathCropUrl,
+            pageNumber: pageNum,
+          });
+
+          extractedTextParts.push(mathSpeech);
+          i = matchedMath.lineIndexEnd - 1;
           continue;
         }
 
@@ -794,6 +856,7 @@ export async function parsePdfFile(file: File): Promise<ParsedFileResult> {
       title: file.name.replace(/\.[^/.]+$/, ''),
       content: 'Error parsing PDF. Please make sure the PDF has selectable text and not scanned images.',
       fileType: 'pdf',
+      paragraphs: [],
     };
   }
 }
@@ -1020,14 +1083,15 @@ export async function parseEpubFile(file: File): Promise<ParsedFileResult> {
     chaptersFound.push(detectedChapterTitle);
 
     // Insert Chapter Header Block
+    const chapIdx = paragraphCounter++;
     allParagraphs.push({
       id: `epub-chap-${chapterIdx}`,
-      paragraphIndex: paragraphCounter++,
+      paragraphIndex: chapIdx,
       sentences: [
         {
           id: `epub-chap-s-${chapterIdx}`,
           globalIndex: 0,
-          paragraphIndex: paragraphCounter,
+          paragraphIndex: chapIdx,
           sentenceIndexInParagraph: 0,
           text: detectedChapterTitle,
           words: tokenizeWords(detectedChapterTitle),
@@ -1047,11 +1111,17 @@ export async function parseEpubFile(file: File): Promise<ParsedFileResult> {
     blockNodes.forEach((node) => {
       const tagName = node.tagName.toLowerCase();
 
+      // Prevent duplicate extraction of nested elements already handled by parent block (table/ul/ol/blockquote/pre)
+      if (node.parentElement?.closest('table, ul, ol, blockquote, pre')) {
+        return;
+      }
+
       // Divider
       if (tagName === 'hr') {
+        const divIdx = paragraphCounter++;
         allParagraphs.push({
-          id: `epub-div-${paragraphCounter}`,
-          paragraphIndex: paragraphCounter++,
+          id: `epub-div-${divIdx}`,
+          paragraphIndex: divIdx,
           sentences: [],
           rawText: '✦ ✦ ✦',
           blockType: 'divider',
@@ -1083,6 +1153,7 @@ export async function parseEpubFile(file: File): Promise<ParsedFileResult> {
           }
         }
         if (headers.length > 0 || rows.length > 0) {
+          const tblIdx = paragraphCounter++;
           const tableSpeech = [
             headers.join(', '),
             ...rows.map((r) => r.join(' | ')),
@@ -1092,9 +1163,9 @@ export async function parseEpubFile(file: File): Promise<ParsedFileResult> {
 
           const sentenceItems: SentenceItem[] = [
             {
-              id: `epub-tbl-s-${paragraphCounter}`,
+              id: `epub-tbl-s-${tblIdx}`,
               globalIndex: 0,
-              paragraphIndex: paragraphCounter,
+              paragraphIndex: tblIdx,
               sentenceIndexInParagraph: 0,
               text: tableSpeech,
               words: tokenizeWords(tableSpeech),
@@ -1102,8 +1173,8 @@ export async function parseEpubFile(file: File): Promise<ParsedFileResult> {
           ];
 
           allParagraphs.push({
-            id: `epub-tbl-${paragraphCounter}`,
-            paragraphIndex: paragraphCounter++,
+            id: `epub-tbl-${tblIdx}`,
+            paragraphIndex: tblIdx,
             sentences: sentenceItems,
             rawText: tableSpeech,
             blockType: 'table',
@@ -1121,16 +1192,17 @@ export async function parseEpubFile(file: File): Promise<ParsedFileResult> {
           const text = decodeHtmlAndNormalizeQuotes(li.textContent || '').trim();
           if (text.length === 0) return;
 
+          const itemIdx = paragraphCounter++;
           const marker = tagName === 'ol' ? `${liIdx + 1}.` : '•';
           const styledTokens = extractStyledTokensFromEpubElement(li);
           allParagraphs.push({
-            id: `epub-li-${paragraphCounter}`,
-            paragraphIndex: paragraphCounter++,
+            id: `epub-li-${itemIdx}`,
+            paragraphIndex: itemIdx,
             sentences: [
               {
-                id: `epub-li-s-${paragraphCounter}`,
+                id: `epub-li-s-${itemIdx}`,
                 globalIndex: 0,
-                paragraphIndex: paragraphCounter,
+                paragraphIndex: itemIdx,
                 sentenceIndexInParagraph: 0,
                 text,
                 words: styledTokens.length > 0 ? styledTokens : tokenizeWords(text),
@@ -1193,6 +1265,7 @@ export async function parseEpubFile(file: File): Promise<ParsedFileResult> {
       const finalSentences = rawSentences.length > 0 ? rawSentences : [text];
       const sentenceItems: SentenceItem[] = [];
 
+      const pIdx = paragraphCounter++;
       finalSentences.forEach((sText, sIdx) => {
         // If we have extracted styled tokens matching the sentence length, use them
         const words = styledTokens.length > 0 && finalSentences.length === 1
@@ -1200,9 +1273,9 @@ export async function parseEpubFile(file: File): Promise<ParsedFileResult> {
           : tokenizeWords(sText);
 
         sentenceItems.push({
-          id: `epub-p-${paragraphCounter}-s-${sIdx}`,
+          id: `epub-p-${pIdx}-s-${sIdx}`,
           globalIndex: 0,
-          paragraphIndex: paragraphCounter,
+          paragraphIndex: pIdx,
           sentenceIndexInParagraph: sIdx,
           text: sText,
           words,
@@ -1210,8 +1283,8 @@ export async function parseEpubFile(file: File): Promise<ParsedFileResult> {
       });
 
       allParagraphs.push({
-        id: `epub-p-${paragraphCounter}`,
-        paragraphIndex: paragraphCounter++,
+        id: `epub-p-${pIdx}`,
+        paragraphIndex: pIdx,
         sentences: sentenceItems,
         rawText: text,
         blockType,

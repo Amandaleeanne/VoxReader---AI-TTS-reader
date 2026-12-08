@@ -22,7 +22,13 @@ export function sanitizeStoredArticle(doc: ArticleDocument): ArticleDocument {
   // If this is a sample article that was updated with math/tables, sync with latest version
   if (doc.id && doc.id.startsWith('sample-')) {
     const sample = SAMPLE_ARTICLES.find((s) => s.id === doc.id);
-    if (sample && (sample.content !== doc.rawContent || !doc.paragraphs.some((p) => p.blockType === 'table' || p.blockType === 'math'))) {
+    const sampleHasStructuredBlocks =
+      Boolean(sample) && (sample!.content.includes('|') || sample!.content.includes('$$'));
+    const missingExpectedStructure =
+      sampleHasStructuredBlocks &&
+      !doc.paragraphs.some((p) => p.blockType === 'table' || p.blockType === 'math');
+
+    if (sample && (sample.content !== doc.rawContent || missingExpectedStructure)) {
       const reParsed = parseTextIntoDocument(sample.content, {
         title: sample.title,
         author: sample.author,
@@ -37,15 +43,21 @@ export function sanitizeStoredArticle(doc: ArticleDocument): ArticleDocument {
     }
   }
 
-  // If document has unparsed truth tables, markdown tables or display math, re-parse
-  if (
-    doc.rawContent &&
-    (!doc.paragraphs.some((p) => p.blockType === 'table') &&
-      (doc.rawContent.includes('|') ||
-        detectMashedTruthTableInParagraphText(doc.rawContent) ||
-        /\b(T\s+T\s+T|True\s+True|1\s+0\s+0)\b/i.test(doc.rawContent))) ||
-    (doc.rawContent && doc.rawContent.includes('$$') && !doc.paragraphs.some((p) => p.blockType === 'math'))
-  ) {
+  // Only re-parse plain text / markdown / webpage docs if they have unparsed markdown tables or display math.
+  // Never overwrite PDF/EPUB documents or documents carrying visual image crops.
+  const isRichBinaryDoc = doc.fileType === 'pdf' || doc.fileType === 'epub';
+  const hasVisualCrops = doc.paragraphs.some((p) =>
+    Boolean(p.imageUrl || p.tableData?.imageUrl || p.figureData?.imageUrl || p.mathData?.imageUrl)
+  );
+  const needsUnparsedTable =
+    !doc.paragraphs.some((p) => p.blockType === 'table') &&
+    (doc.rawContent.includes('|') ||
+      Boolean(detectMashedTruthTableInParagraphText(doc.rawContent)) ||
+      /\b(T\s+T\s+T|True\s+True|1\s+0\s+0)\b/i.test(doc.rawContent));
+  const needsUnparsedMath =
+    doc.rawContent.includes('$$') && !doc.paragraphs.some((p) => p.blockType === 'math');
+
+  if (!isRichBinaryDoc && !hasVisualCrops && doc.rawContent && (needsUnparsedTable || needsUnparsedMath)) {
     const reParsed = parseTextIntoDocument(doc.rawContent, {
       title: doc.title,
       author: doc.author,
@@ -64,7 +76,7 @@ export function sanitizeStoredArticle(doc: ArticleDocument): ArticleDocument {
 
   let changed = false;
 
-  // If document contains paragraphs with mashed truth tables, reconcile them into structured tables
+  // If document contains prose paragraphs with mashed truth tables, reconcile them into structured tables
   const hasMashedTruthTable = doc.paragraphs.some(
     (p) => p.blockType === 'paragraph' && !p.tableData && detectMashedTruthTableInParagraphText(p.rawText)
   );
@@ -76,14 +88,14 @@ export function sanitizeStoredArticle(doc: ArticleDocument): ArticleDocument {
 
   const rawCleanTitle = decodeHtmlAndNormalizeQuotes(doc.title || '');
   if (rawCleanTitle !== doc.title) {
-    doc.title = rawCleanTitle;
+    doc = { ...doc, title: rawCleanTitle };
     changed = true;
   }
 
   if (doc.rawContent) {
     const rawCleanContent = decodeHtmlAndNormalizeQuotes(doc.rawContent);
     if (rawCleanContent !== doc.rawContent) {
-      doc.rawContent = rawCleanContent;
+      doc = { ...doc, rawContent: rawCleanContent };
       changed = true;
     }
   }
@@ -106,7 +118,7 @@ export function sanitizeStoredArticle(doc: ArticleDocument): ArticleDocument {
     let isHeading = p.isHeading;
     let headingLevel = p.headingLevel;
     const headingMatch = p.rawText?.match(/^(#{1,4})\s+(.+)$/);
-    if (headingMatch && !isHeading) {
+    if (headingMatch && !isHeading && p.blockType !== 'math' && p.blockType !== 'figure' && p.blockType !== 'table') {
       isHeading = true;
       headingLevel = headingMatch[1].length;
       changed = true;
@@ -128,7 +140,27 @@ export function sanitizeStoredArticle(doc: ArticleDocument): ArticleDocument {
         rows: cleanRows,
         title: cleanTitle,
       };
-      if (JSON.stringify(updatedTableData) !== JSON.stringify(p.tableData)) {
+      if (
+        cleanTitle !== p.tableData.title ||
+        cleanHeaders.some((h, idx) => h !== p.tableData!.headers[idx]) ||
+        cleanRows.some((r, rIdx) => r.some((c, cIdx) => c !== p.tableData!.rows[rIdx]?.[cIdx]))
+      ) {
+        changed = true;
+      }
+    }
+
+    let updatedMathData = p.mathData;
+    if (p.mathData) {
+      const cleanMathTitle = p.mathData.title ? decodeHtmlAndNormalizeQuotes(p.mathData.title) : p.mathData.title;
+      const cleanProblemText = p.mathData.problemText
+        ? decodeHtmlAndNormalizeQuotes(p.mathData.problemText)
+        : p.mathData.problemText;
+      if (cleanMathTitle !== p.mathData.title || cleanProblemText !== p.mathData.problemText) {
+        updatedMathData = {
+          ...p.mathData,
+          title: cleanMathTitle,
+          problemText: cleanProblemText,
+        };
         changed = true;
       }
     }
@@ -137,6 +169,7 @@ export function sanitizeStoredArticle(doc: ArticleDocument): ArticleDocument {
       ...p,
       rawText: cleanRawText,
       tableData: updatedTableData,
+      mathData: updatedMathData,
       isHeading,
       headingLevel,
       sentences: p.sentences.map((s) => {
@@ -219,10 +252,11 @@ export async function saveArticleToStorage(article: ArticleDocument): Promise<vo
     return new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
-      const req = store.put(article);
+      store.put(article);
 
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
   } catch (err) {
     console.warn('Falling back to localStorage for article saving', err);

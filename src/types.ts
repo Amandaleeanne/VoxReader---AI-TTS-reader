@@ -86,6 +86,10 @@ export interface ParagraphItem {
     rawLatex: string;
     displayMode: boolean;
     spokenText?: string;
+    imageUrl?: string; // High-resolution "take a picture" crop of the math problem / formula
+    title?: string;
+    problemNumber?: string; // e.g. "Problem 1.1", "Exercise 2"
+    problemText?: string;
   };
   runningHeader?: string;
   runningFooter?: string;

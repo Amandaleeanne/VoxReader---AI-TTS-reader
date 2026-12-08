@@ -15,6 +15,7 @@ import {
   deleteArticleFromStorage,
   toggleArticleFavorite,
   saveArticleToStorage,
+  sanitizeStoredArticle,
 } from '../utils/storage';
 
 interface LibraryModalProps {
@@ -78,15 +79,17 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
     }
   };
 
-  // Export Library
+  // Export Library using Blob URL (supports large PDF libraries with cropped images)
   const handleExport = () => {
-    const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(articles, null, 2));
+    const blob = new Blob([JSON.stringify(articles, null, 2)], { type: 'application/json' });
+    const blobUrl = URL.createObjectURL(blob);
     const downloadAnchor = document.createElement('a');
-    downloadAnchor.setAttribute('href', dataStr);
+    downloadAnchor.setAttribute('href', blobUrl);
     downloadAnchor.setAttribute('download', `voxread-library-${new Date().toISOString().slice(0, 10)}.json`);
     document.body.appendChild(downloadAnchor);
     downloadAnchor.click();
     downloadAnchor.remove();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
   };
 
   // Import Library
@@ -100,14 +103,16 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
       try {
         const imported = JSON.parse(event.target?.result as string);
         if (Array.isArray(imported)) {
+          let importedCount = 0;
           for (const doc of imported) {
-            if (doc.id && doc.paragraphs) {
-              await saveArticleToStorage(doc);
+            if (doc && doc.id && Array.isArray(doc.paragraphs)) {
+              await saveArticleToStorage(sanitizeStoredArticle(doc));
+              importedCount++;
             }
           }
           const reloaded = await getAllArticlesFromStorage();
           onArticlesChange(reloaded);
-          setImportMessage(`Imported ${imported.length} articles successfully.`);
+          setImportMessage(`Imported ${importedCount} articles successfully.`);
         }
       } catch (err) {
         setImportMessage('Invalid library backup file format.');

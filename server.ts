@@ -917,9 +917,35 @@ async function startServer() {
       server: {
         middlewareMode: true,
         hmr: false,
+        ws: false,
       },
       appType: "spa",
     });
+
+    // Prevent Vite 8 client from attempting to open a vite-hmr WebSocket when HMR is disabled
+    let cachedNoWsViteClient: string | null = null;
+    app.get("/@vite/client", async (_req, res, next) => {
+      try {
+        if (!cachedNoWsViteClient) {
+          const transformed = await vite.transformRequest("/@vite/client");
+          if (transformed?.code) {
+            cachedNoWsViteClient = transformed.code.replace(
+              "const createWebSocketModuleRunnerTransport = (options) => {",
+              "const createWebSocketModuleRunnerTransport = () => ({ connect: async () => {}, disconnect: async () => {}, send: () => {} }); const _unusedWsTransport = (options) => {"
+            );
+          }
+        }
+        if (cachedNoWsViteClient) {
+          res.setHeader("Content-Type", "application/javascript");
+          res.send(cachedNoWsViteClient);
+          return;
+        }
+      } catch {
+        // Fall back to default Vite middleware
+      }
+      next();
+    });
+
     app.use(vite.middlewares);
   } else {
     app.use(express.static(path.resolve(__dirname, "dist")));

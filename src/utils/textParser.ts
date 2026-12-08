@@ -95,7 +95,7 @@ export function decodeHtmlAndNormalizeQuotes(text: string): string {
     .replace(/þ/g, '+')
     .replace(/\u0002/g, '·')
     .replace(/¨/g, '¯')
-    .replace(/(\w)\s*!\s*(\w)/g, '$1 → $2')
+    .replace(/\b([A-Za-z0-9)])\s+!\s+([A-Za-z0-9(¬~])/g, '$1 → $2')
     .replace(/2\s*\^\s*n\b/g, '2ⁿ')
     .replace(/2\s*n\s+(?=possible\s+tuples)/gi, '2ⁿ ')
     .replace(/\bv\s*_\s*1\b|\bv\s+1\b(?=\s*\.\.\.|\s*\.\s*\.\s*\.)/gi, 'v₁')

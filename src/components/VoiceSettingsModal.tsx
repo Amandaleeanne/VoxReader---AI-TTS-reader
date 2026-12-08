@@ -57,6 +57,7 @@ export const VoiceSettingsModal: React.FC<VoiceSettingsModalProps> = ({
   const [browserVoices, setBrowserVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [isPreviewing, setIsPreviewing] = useState(false);
   const [showApiKeys, setShowApiKeys] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
 
   // Populate browser speech synthesis voices
   useEffect(() => {
@@ -110,6 +111,7 @@ export const VoiceSettingsModal: React.FC<VoiceSettingsModalProps> = ({
   const handlePreview = async () => {
     if (isPreviewing) return;
     setIsPreviewing(true);
+    setPreviewError(null);
 
     const previewPhrase = 'Welcome to VoxRead. Reading aloud with synchronized highlighting.';
 
@@ -178,10 +180,11 @@ export const VoiceSettingsModal: React.FC<VoiceSettingsModalProps> = ({
         }
       } else {
         const err = await res.json().catch(() => ({}));
-        alert(err.error || 'Voice test failed. Check settings or API key.');
+        setPreviewError(err.error || 'Voice test failed. Check settings or API key.');
       }
-    } catch (err) {
+    } catch (err: any) {
       console.warn('Preview failed:', err);
+      setPreviewError(err?.message || 'Voice preview failed.');
     }
     setIsPreviewing(false);
   };
@@ -604,22 +607,29 @@ export const VoiceSettingsModal: React.FC<VoiceSettingsModalProps> = ({
         </div>
 
         {/* Footer with Audition Button */}
-        <div className="px-6 py-4 bg-neutral-50 dark:bg-neutral-800/80 border-t border-neutral-100 dark:border-neutral-800 flex items-center justify-between">
-          <button
-            onClick={handlePreview}
-            disabled={isPreviewing}
-            className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold border border-neutral-300 dark:border-neutral-600 hover:bg-white dark:hover:bg-neutral-700 text-neutral-800 dark:text-neutral-200 transition-colors disabled:opacity-50"
-          >
-            <Play className="w-3.5 h-3.5 fill-current" />
-            <span>{isPreviewing ? 'Testing Voice...' : 'Audition Voice'}</span>
-          </button>
+        <div className="px-6 py-4 bg-neutral-50 dark:bg-neutral-800/80 border-t border-neutral-100 dark:border-neutral-800 space-y-2">
+          {previewError && (
+            <div className="text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 px-3 py-1.5 rounded-lg">
+              {previewError}
+            </div>
+          )}
+          <div className="flex items-center justify-between">
+            <button
+              onClick={handlePreview}
+              disabled={isPreviewing}
+              className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold border border-neutral-300 dark:border-neutral-600 hover:bg-white dark:hover:bg-neutral-700 text-neutral-800 dark:text-neutral-200 transition-colors disabled:opacity-50"
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              <span>{isPreviewing ? 'Testing Voice...' : 'Audition Voice'}</span>
+            </button>
 
-          <button
-            onClick={onClose}
-            className="px-5 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-xs font-semibold shadow-sm transition-all"
-          >
-            Apply & Close
-          </button>
+            <button
+              onClick={onClose}
+              className="px-5 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-xs font-semibold shadow-sm transition-all"
+            >
+              Apply & Close
+            </button>
+          </div>
         </div>
       </div>
     </div>

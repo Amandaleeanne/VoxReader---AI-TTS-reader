@@ -277,11 +277,16 @@ export class TTSController {
     }
   }
 
-  public async nextSentence() {
+  public async nextSentence(fromAutoAdvance: boolean = false) {
     if (this.currentIndex + 1 < this.sentences.length) {
-      // Natural continuous transition - do not interrupt or wipe audio pipelines
-      await this.playSentence(this.currentIndex + 1, false);
-    } else {
+      if (fromAutoAdvance) {
+        // Natural continuous transition - do not interrupt or wipe audio pipelines
+        await this.playSentence(this.currentIndex + 1, false);
+      } else {
+        // Manual skip forward works both while playing and while paused
+        await this.jumpToSentence(this.currentIndex + 1, this.isPlaying);
+      }
+    } else if (fromAutoAdvance) {
       this.stop();
       this.callbacks.onFinish?.();
     }
@@ -421,7 +426,7 @@ export class TTSController {
       this.callbacks.onWordBoundary?.(null, 0);
       if (this.isPlaying) {
         // Instant seamless advance without cancelling synthesis pipeline!
-        this.nextSentence();
+        this.nextSentence(true);
       }
     };
 
@@ -536,7 +541,7 @@ export class TTSController {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                text: sentence.text.trim(),
+                text: cleanSpoken,
                 voice: 'en-US-AriaNeural',
               }),
               signal,
@@ -586,6 +591,7 @@ export class TTSController {
     if (this.preloadedIndex === nextIndex || this.isPreloadPending) return;
 
     this.isPreloadPending = true;
+    const targetGen = this.currentGenerationId;
     const nextSentence = this.sentences[nextIndex];
     const standby = this.getStandbyAudio();
     if (!standby) {
@@ -595,7 +601,7 @@ export class TTSController {
 
     try {
       const audioUrl = await this.fetchAudioUrl(nextSentence);
-      if (this.isPlaying) {
+      if (this.isPlaying && this.currentGenerationId === targetGen) {
         standby.pause();
         standby.currentTime = 0;
         standby.defaultPlaybackRate = this.settings.rate;
@@ -620,10 +626,11 @@ export class TTSController {
    */
   private triggerDynamicPrefetch(fromIndex: number) {
     if (!this.isPlaying || this.settings.engine === 'webspeech') return;
+    const targetGen = this.currentGenerationId;
 
     if (fromIndex + 1 < this.sentences.length) {
       this.preloadNextSentence(fromIndex + 1).then(() => {
-        if (this.isPlaying && fromIndex + 2 < this.sentences.length) {
+        if (this.isPlaying && this.currentGenerationId === targetGen && fromIndex + 2 < this.sentences.length) {
           const warmSentence = this.sentences[fromIndex + 2];
           if (warmSentence) {
             const key = this.getCacheKey(warmSentence);
@@ -776,7 +783,7 @@ export class TTSController {
         this.timeUpdateAnimFrame = null;
       }
 
-      this.nextSentence();
+      this.nextSentence(true);
     };
 
     const enforceRate = (audio: HTMLAudioElement) => {

@@ -80,6 +80,11 @@ export default function App() {
   }, [document]);
 
   const [currentSentenceIndex, setCurrentSentenceIndex] = useState(0);
+  const currentSentenceIndexRef = useRef(0);
+  useEffect(() => {
+    currentSentenceIndexRef.current = currentSentenceIndex;
+  }, [currentSentenceIndex]);
+
   const [currentWordIndex, setCurrentWordIndex] = useState<number | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
@@ -139,8 +144,10 @@ export default function App() {
         const found = list.find((a) => a.id === activeId);
         if (found) {
           const sanitized = sanitizeStoredArticle(found);
+          const resumeIdx = sanitized.lastReadSentenceIndex || 0;
+          currentSentenceIndexRef.current = resumeIdx;
           setDocument(sanitized);
-          setCurrentSentenceIndex(sanitized.lastReadSentenceIndex || 0);
+          setCurrentSentenceIndex(resumeIdx);
         }
       }
     };
@@ -151,8 +158,17 @@ export default function App() {
   useEffect(() => {
     const controller = new TTSController(voiceSettings, {
       onSentenceChange: (idx) => {
+        currentSentenceIndexRef.current = idx;
         setCurrentSentenceIndex(idx);
-        updateArticleProgress(document.id, idx);
+        const activeId = documentRef.current.id;
+        updateArticleProgress(activeId, idx);
+        setSavedArticles((prev) =>
+          prev.map((a) =>
+            a.id === activeId
+              ? { ...a, lastReadSentenceIndex: idx, lastOpenedAt: Date.now() }
+              : a
+          )
+        );
       },
       onWordBoundary: (wIdx) => {
         setCurrentWordIndex(wIdx);
@@ -172,30 +188,30 @@ export default function App() {
     ttsControllerRef.current = controller;
 
     // Flatten all sentences across paragraphs
-    const allSentences = document.paragraphs.flatMap((p) => p.sentences);
-    controller.setSentences(allSentences, currentSentenceIndex);
+    const allSentences = documentRef.current.paragraphs.flatMap((p) => p.sentences);
+    controller.setSentences(allSentences, currentSentenceIndexRef.current);
 
     return () => {
       controller.destroy();
     };
-  }, []); // Run once on mount
+  }, [showToast]); // Run once on mount
 
   // Update sentences in controller whenever document changes
   useEffect(() => {
     if (ttsControllerRef.current) {
       const allSentences = document.paragraphs.flatMap((p) => p.sentences);
-      ttsControllerRef.current.setSentences(allSentences, currentSentenceIndex);
+      ttsControllerRef.current.setSentences(allSentences, currentSentenceIndexRef.current);
     }
   }, [document]);
 
   // Update voice settings in controller and persistence
-  const handleUpdateVoiceSettings = (newSettings: VoiceSettings) => {
+  const handleUpdateVoiceSettings = useCallback((newSettings: VoiceSettings) => {
     setVoiceSettings(newSettings);
     saveSettings(SETTINGS_KEY, newSettings);
     if (ttsControllerRef.current) {
       ttsControllerRef.current.updateSettings(newSettings);
     }
-  };
+  }, []);
 
   // Playback control actions
   const handleTogglePlay = () => {
@@ -219,9 +235,14 @@ export default function App() {
     ttsControllerRef.current?.replayCurrent();
   };
 
-  const handleSpeedChange = (rate: number) => {
-    handleUpdateVoiceSettings({ ...voiceSettings, rate });
-  };
+  const handleSpeedChange = useCallback((rate: number) => {
+    setVoiceSettings((prev) => {
+      const updated = { ...prev, rate };
+      saveSettings(SETTINGS_KEY, updated);
+      ttsControllerRef.current?.updateSettings(updated);
+      return updated;
+    });
+  }, []);
 
   const handleJumpToSentence = (index: number) => {
     setCurrentSentenceIndex(index);
@@ -256,6 +277,7 @@ export default function App() {
       }
     }
 
+    currentSentenceIndexRef.current = 0;
     setDocument(sanitized);
     setCurrentSentenceIndex(0);
     setCurrentWordIndex(null);
@@ -327,6 +349,7 @@ export default function App() {
     ttsControllerRef.current?.stop();
 
     const sanitized = sanitizeStoredArticle(article);
+    currentSentenceIndexRef.current = startSentenceIndex;
     setDocument(sanitized);
     setCurrentSentenceIndex(startSentenceIndex);
     setCurrentWordIndex(null);
@@ -400,8 +423,33 @@ export default function App() {
   // Global Keyboard Shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Ignore if user is typing in an input or textarea
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) {
+      if (e.key === 'Escape') {
+        setIsImportOpen(false);
+        setIsVoiceOpen(false);
+        setIsLibraryOpen(false);
+        setIsAppearanceOpen(false);
+        setIsShortcutsOpen(false);
+        setDuplicateConflict(null);
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)
+      ) {
+        return;
+      }
+
+      const anyModalOpen =
+        isImportOpen ||
+        isVoiceOpen ||
+        isLibraryOpen ||
+        isAppearanceOpen ||
+        isShortcutsOpen ||
+        Boolean(duplicateConflict);
+
+      if (anyModalOpen) {
         return;
       }
 
@@ -435,18 +483,22 @@ export default function App() {
       } else if (e.key === '?') {
         e.preventDefault();
         setIsShortcutsOpen((prev) => !prev);
-      } else if (e.key === 'Escape') {
-        setIsImportOpen(false);
-        setIsVoiceOpen(false);
-        setIsLibraryOpen(false);
-        setIsAppearanceOpen(false);
-        setIsShortcutsOpen(false);
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isPlaying, voiceSettings.rate]);
+  }, [
+    isPlaying,
+    voiceSettings.rate,
+    handleSpeedChange,
+    isImportOpen,
+    isVoiceOpen,
+    isLibraryOpen,
+    isAppearanceOpen,
+    isShortcutsOpen,
+    duplicateConflict,
+  ]);
 
   return (
     <div className="min-h-screen flex flex-col font-sans transition-colors duration-200">

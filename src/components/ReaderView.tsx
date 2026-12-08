@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { ArticleDocument, DisplaySettings, SentenceItem, WordToken, TocItem, ParagraphItem } from '../types';
 import { tokenizeWords, decodeHtmlAndNormalizeQuotes, extractLinkFromToken } from '../utils/textParser';
 import { isTruthValueToken } from '../utils/tableDetector';
+import { containsMath, splitTextWithMath } from '../utils/mathUtils';
 import { MathView } from './MathView';
 import {
   ExternalLink,
@@ -166,26 +167,30 @@ const ReaderTableBlock: React.FC<ReaderTableBlockProps> = ({
   defaultTableDisplay = 'both',
 }) => {
   const tableData = paragraph.tableData;
-  if (!tableData) return null;
-
-  const { headers, rows, alignments, isTruthTable, title: tableTitle, imageUrl } = tableData;
-  const isTruth =
-    isTruthTable ||
-    (rows.length >= 2 && rows.every((r) => r.length >= 2 && r.every((c) => isTruthValueToken(c))));
+  const imageUrl = tableData?.imageUrl;
 
   const initialMode: 'pdf' | 'table' | 'both' = imageUrl
     ? (defaultTableDisplay || 'both')
     : 'table';
   const [viewMode, setViewMode] = useState<'pdf' | 'table' | 'both'>(initialMode);
+  const [copied, setCopied] = useState(false);
+  const [isZoomed, setIsZoomed] = useState(false);
 
   // Update default view mode when setting changes
   useEffect(() => {
     if (imageUrl && defaultTableDisplay) {
       setViewMode(defaultTableDisplay);
+    } else if (!imageUrl) {
+      setViewMode('table');
     }
   }, [defaultTableDisplay, imageUrl]);
-  const [copied, setCopied] = useState(false);
-  const [isZoomed, setIsZoomed] = useState(false);
+
+  if (!tableData) return null;
+
+  const { headers, rows, alignments, isTruthTable, title: tableTitle } = tableData;
+  const isTruth =
+    isTruthTable ||
+    (rows.length >= 2 && rows.every((r) => r.length >= 2 && r.every((c) => isTruthValueToken(c))));
 
   const getColAlign = (idx: number) => {
     const al = alignments?.[idx];
@@ -198,6 +203,8 @@ const ReaderTableBlock: React.FC<ReaderTableBlockProps> = ({
     (s) => s.globalIndex === currentSentenceIndex
   );
   const isTableActive = Boolean(activeSentenceInTable);
+  const firstSentence = paragraph.sentences[0];
+  const useOuterSentenceAnchor = viewMode === 'pdf' && Boolean(firstSentence);
 
   const handleCopyMarkdown = () => {
     let md = '';
@@ -217,7 +224,14 @@ const ReaderTableBlock: React.FC<ReaderTableBlockProps> = ({
 
   return (
     <div
-      id={paragraph.id}
+      id={useOuterSentenceAnchor ? `sentence-${firstSentence.globalIndex}` : paragraph.id}
+      ref={
+        useOuterSentenceAnchor && isTableActive
+          ? (el) => {
+              if (el) activeSentenceRef.current = el;
+            }
+          : undefined
+      }
       className={`my-8 overflow-hidden rounded-2xl border transition-all shadow-xs ${
         isTableActive
           ? isTruth
@@ -291,6 +305,17 @@ const ReaderTableBlock: React.FC<ReaderTableBlockProps> = ({
             </div>
           )}
 
+          {firstSentence && (
+            <button
+              type="button"
+              onClick={() => onSentenceClick(firstSentence.globalIndex)}
+              className="p-1.5 rounded-lg text-neutral-500 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-neutral-200/50 dark:hover:bg-neutral-800 transition-colors flex items-center gap-1"
+              title="Read table aloud"
+            >
+              <Volume2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+
           <button
             type="button"
             onClick={handleCopyMarkdown}
@@ -362,7 +387,7 @@ const ReaderTableBlock: React.FC<ReaderTableBlockProps> = ({
                   <tr
                     key={rIdx}
                     id={rowSentence ? `sentence-${rowSentence.globalIndex}` : undefined}
-                    ref={isCurrentRow ? (el) => { if (activeSentenceRef.current !== undefined) activeSentenceRef.current = el; } : null}
+                    ref={isCurrentRow ? (el) => { if (el) activeSentenceRef.current = el; } : undefined}
                     onClick={() => {
                       if (rowSentence) {
                         onSentenceClick(rowSentence.globalIndex);
@@ -491,7 +516,7 @@ const ReaderFigureBlock: React.FC<ReaderFigureBlockProps> = ({
       {/* Caption */}
       <figcaption
         id={sentence ? `sentence-${sentence.globalIndex}` : undefined}
-        ref={isCurrentSentence ? (el) => { if (activeSentenceRef.current !== undefined) activeSentenceRef.current = el; } : null}
+        ref={isCurrentSentence ? (el) => { if (el) activeSentenceRef.current = el; } : undefined}
         onClick={() => sentence && onSentenceClick(sentence.globalIndex)}
         className={`px-5 py-3 border-t border-neutral-200/60 dark:border-neutral-800 text-xs sm:text-sm text-center font-medium cursor-pointer transition-colors ${
           isCurrentSentence
@@ -502,6 +527,250 @@ const ReaderFigureBlock: React.FC<ReaderFigureBlockProps> = ({
         {fig?.caption || paragraph.rawText}
       </figcaption>
     </figure>
+  );
+};
+
+interface ReaderMathBlockProps {
+  paragraph: ParagraphItem;
+  currentSentenceIndex: number;
+  isPlaying: boolean;
+  activeSentenceRef: React.RefObject<HTMLElement | null>;
+  onSentenceClick: (sentenceIndex: number) => void;
+}
+
+const ReaderMathBlock: React.FC<ReaderMathBlockProps> = ({
+  paragraph,
+  currentSentenceIndex,
+  isPlaying,
+  activeSentenceRef,
+  onSentenceClick,
+}) => {
+  const mathData = paragraph.mathData;
+  const imageUrl = mathData?.imageUrl || paragraph.imageUrl;
+
+  // Use the PDF visual crop ("take a picture") by default whenever available
+  const [viewMode, setViewMode] = useState<'pdf' | 'formula' | 'both'>(imageUrl ? 'pdf' : 'formula');
+  const [copied, setCopied] = useState(false);
+  const [isZoomed, setIsZoomed] = useState(false);
+
+  useEffect(() => {
+    if (!imageUrl) {
+      setViewMode('formula');
+    }
+  }, [imageUrl]);
+
+  if (!mathData) return null;
+
+  const latex = mathData.rawLatex;
+  const problemText = mathData.problemText || latex;
+  const spoken = mathData.spokenText;
+  const label = mathData.problemNumber || mathData.title || 'Mathematical Expression';
+  const sentence = paragraph.sentences[0];
+  const isCurrentSentence = sentence ? sentence.globalIndex === currentSentenceIndex : false;
+  const useOuterSentenceAnchor = viewMode === 'pdf' && Boolean(sentence);
+
+  const handleCopy = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    navigator.clipboard?.writeText(problemText).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    });
+  };
+
+  const renderFormulaOrProblemText = () => {
+    const trimmed = problemText.trim();
+    if (containsMath(trimmed)) {
+      const segments = splitTextWithMath(trimmed);
+      return (
+        <div className="text-base sm:text-lg leading-relaxed text-neutral-800 dark:text-neutral-100 text-left px-2">
+          {segments.map((seg, idx) =>
+            seg.type === 'math' ? (
+              <MathView
+                key={idx}
+                latex={seg.content}
+                displayMode={Boolean(seg.displayMode)}
+                className={seg.displayMode ? 'my-2' : 'mx-0.5 inline-block'}
+              />
+            ) : (
+              <span key={idx}>{seg.content}</span>
+            )
+          )}
+        </div>
+      );
+    }
+
+    // If this is a multi-word English math problem statement without explicit LaTeX delimiters,
+    // display readable text instead of squishing prose inside KaTeX math mode.
+    const looksLikeProseProblem =
+      /\b[a-zA-Z]{3,}\b.*\b[a-zA-Z]{3,}\b/.test(trimmed) &&
+      !/^\\[a-zA-Z]+/.test(trimmed);
+
+    if (looksLikeProseProblem) {
+      return (
+        <p className="text-sm sm:text-base leading-relaxed text-neutral-800 dark:text-neutral-100 text-left font-serif px-2 whitespace-pre-wrap">
+          {trimmed}
+        </p>
+      );
+    }
+
+    return <MathView latex={latex} displayMode={true} className="text-lg sm:text-xl md:text-2xl" />;
+  };
+
+  return (
+    <div
+      id={useOuterSentenceAnchor ? `sentence-${sentence.globalIndex}` : paragraph.id}
+      ref={
+        useOuterSentenceAnchor && isCurrentSentence
+          ? (el) => {
+              if (el) activeSentenceRef.current = el;
+            }
+          : undefined
+      }
+      onClick={() => sentence && onSentenceClick(sentence.globalIndex)}
+      className={`my-8 overflow-hidden rounded-2xl border transition-all cursor-pointer group shadow-xs ${
+        isCurrentSentence
+          ? 'bg-amber-50/90 dark:bg-amber-950/40 border-amber-400 dark:border-amber-600 shadow-md ring-2 ring-amber-400/40'
+          : 'bg-white/95 dark:bg-neutral-900/80 border-neutral-200/90 dark:border-neutral-800 hover:border-amber-300 dark:hover:border-neutral-700'
+      }`}
+    >
+      {/* Math Header Bar */}
+      <div className="px-4 py-2.5 bg-neutral-50/90 dark:bg-neutral-850 border-b border-neutral-200/80 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-500 dark:text-neutral-400 select-none">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full font-mono font-semibold text-[11px] bg-amber-100/80 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300">
+            <span className="font-serif italic font-bold">∑</span>
+            <span>{label}</span>
+          </span>
+          {paragraph.pageNumber && (
+            <>
+              <span>•</span>
+              <span>Page {paragraph.pageNumber}</span>
+            </>
+          )}
+          {isCurrentSentence && isPlaying && (
+            <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-medium animate-pulse">
+              <Volume2 className="w-3.5 h-3.5" /> Reading aloud
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 ml-auto" onClick={(e) => e.stopPropagation()}>
+          {imageUrl && (
+            <div className="flex items-center bg-neutral-200/60 dark:bg-neutral-800 p-0.5 rounded-lg text-[11px] font-medium">
+              <button
+                type="button"
+                onClick={() => setViewMode('pdf')}
+                className={`px-2 py-1 rounded-md transition-all flex items-center gap-1 ${
+                  viewMode === 'pdf'
+                    ? 'bg-white dark:bg-neutral-700 text-neutral-900 dark:text-neutral-100 shadow-2xs font-semibold'
+                    : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900'
+                }`}
+                title="View original visual snapshot from PDF"
+              >
+                <FileImage className="w-3 h-3" />
+                <span>PDF View</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('formula')}
+                className={`px-2 py-1 rounded-md transition-all flex items-center gap-1 ${
+                  viewMode === 'formula'
+                    ? 'bg-white dark:bg-neutral-700 text-neutral-900 dark:text-neutral-100 shadow-2xs font-semibold'
+                    : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900'
+                }`}
+                title="View extracted text / formula"
+              >
+                <span className="font-serif italic font-bold">∑</span>
+                <span>Text / Formula</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('both')}
+                className={`px-2 py-1 rounded-md transition-all flex items-center gap-1 ${
+                  viewMode === 'both'
+                    ? 'bg-white dark:bg-neutral-700 text-neutral-900 dark:text-neutral-100 shadow-2xs font-semibold'
+                    : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900'
+                }`}
+                title="View both PDF snapshot and extracted formula"
+              >
+                <Layers className="w-3 h-3" />
+                <span>Both</span>
+              </button>
+            </div>
+          )}
+
+          {sentence && (
+            <button
+              type="button"
+              onClick={() => onSentenceClick(sentence.globalIndex)}
+              className="p-1.5 rounded-lg text-neutral-500 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-neutral-200/50 dark:hover:bg-neutral-800 transition-colors flex items-center gap-1"
+              title="Read math problem aloud"
+            >
+              <Volume2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="p-1.5 rounded-lg text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 hover:bg-neutral-200/50 dark:hover:bg-neutral-800 transition-colors flex items-center gap-1 text-[11px]"
+            title="Copy formula or problem text"
+          >
+            {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+          </button>
+        </div>
+      </div>
+
+      {/* PDF Visual Crop ("Take a picture" display) */}
+      {(viewMode === 'pdf' || viewMode === 'both') && imageUrl && (
+        <div className="p-4 bg-white dark:bg-neutral-950/30 flex flex-col items-center justify-center border-b border-neutral-100 dark:border-neutral-850">
+          <div className="relative group/crop max-w-full overflow-hidden rounded-xl border border-neutral-200/70 dark:border-neutral-800 bg-white p-2 shadow-2xs">
+            <img
+              src={imageUrl}
+              alt={label}
+              className={`max-w-full object-contain mx-auto transition-all ${
+                isZoomed ? 'max-h-[800px] scale-105' : 'max-h-[420px]'
+              }`}
+            />
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setIsZoomed(!isZoomed);
+              }}
+              className="absolute top-2.5 right-2.5 p-1.5 rounded-lg bg-neutral-900/75 hover:bg-neutral-900 text-white opacity-0 group-hover/crop:opacity-100 transition-opacity text-xs flex items-center gap-1 shadow-sm"
+              title="Toggle Zoom"
+            >
+              <Eye className="w-3.5 h-3.5" />
+              <span>{isZoomed ? 'Reset' : 'Zoom'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Extracted Formula / Text Fallback */}
+      {(viewMode === 'formula' || viewMode === 'both' || !imageUrl) && (
+        <div
+          id={sentence && viewMode !== 'pdf' ? `sentence-${sentence.globalIndex}` : undefined}
+          ref={
+            isCurrentSentence && viewMode !== 'pdf'
+              ? (el) => {
+                  if (el) activeSentenceRef.current = el;
+                }
+              : undefined
+          }
+          className="px-5 py-4 overflow-x-auto text-center select-text"
+        >
+          {renderFormulaOrProblemText()}
+        </div>
+      )}
+
+      {/* Spoken TTS Preview */}
+      {spoken && (isCurrentSentence || viewMode !== 'pdf') && (
+        <div className="px-4 py-2 bg-amber-50/60 dark:bg-amber-950/25 border-t border-neutral-100 dark:border-neutral-800/80 text-xs text-neutral-600 dark:text-neutral-300 italic text-center font-serif">
+          "{spoken}"
+        </div>
+      )}
+    </div>
   );
 };
 
@@ -1175,69 +1444,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 );
               }
 
-              // Math Display Block ($$...$$ or \[...\])
+              // Math Display Block (PDF visual snapshot + formula/text switcher)
               if (paragraph.blockType === 'math' && paragraph.mathData) {
-                const latex = paragraph.mathData.rawLatex;
-                const spoken = paragraph.mathData.spokenText;
-                const sentence = paragraph.sentences[0];
-                const isCurrentSentence = sentence ? sentence.globalIndex === currentSentenceIndex : false;
-
                 return (
-                  <div
+                  <ReaderMathBlock
                     key={paragraph.id}
-                    id={paragraph.id}
-                    onClick={() => sentence && onSentenceClick(sentence.globalIndex)}
-                    className={`my-8 p-6 rounded-2xl border transition-all cursor-pointer group ${
-                      isCurrentSentence
-                        ? 'bg-amber-50/90 dark:bg-amber-950/40 border-amber-400 dark:border-amber-600 shadow-md ring-2 ring-amber-400/40'
-                        : 'bg-white/90 dark:bg-neutral-900/80 border-neutral-200/90 dark:border-neutral-800 hover:border-amber-300 dark:hover:border-neutral-700 shadow-xs'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between mb-3 pb-2 border-b border-neutral-100 dark:border-neutral-800 text-xs">
-                      <div className="flex items-center gap-2">
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full font-mono font-medium text-[11px] bg-amber-100/80 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300">
-                          <span className="font-serif italic font-bold">∑</span> Mathematical Expression
-                        </span>
-                        {isCurrentSentence && isPlaying && (
-                          <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-medium animate-pulse">
-                            <Volume2 className="w-3.5 h-3.5" /> Reading formula aloud
-                          </span>
-                        )}
-                      </div>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          navigator.clipboard.writeText(latex);
-                        }}
-                        className="text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200 transition-colors p-1 px-2 rounded-md hover:bg-neutral-100 dark:hover:bg-neutral-800 inline-flex items-center gap-1 text-[11px]"
-                        title="Copy LaTeX formula"
-                      >
-                        <Copy className="w-3.5 h-3.5" />
-                        <span className="hidden sm:inline">Copy LaTeX</span>
-                      </button>
-                    </div>
-
-                    <div className="py-2 overflow-x-auto text-center select-text">
-                      {sentence ? (
-                        <span
-                          id={`sentence-${sentence.globalIndex}`}
-                          ref={isCurrentSentence ? activeSentenceRef : null}
-                          className="inline-block"
-                        >
-                          <MathView latex={latex} displayMode={true} className="text-lg sm:text-xl md:text-2xl" />
-                        </span>
-                      ) : (
-                        <MathView latex={latex} displayMode={true} className="text-lg sm:text-xl md:text-2xl" />
-                      )}
-                    </div>
-
-                    {spoken && (
-                      <div className="mt-3 pt-2 border-t border-neutral-100 dark:border-neutral-800/80 text-xs text-neutral-500 dark:text-neutral-400 italic text-center font-serif">
-                        "{spoken}"
-                      </div>
-                    )}
-                  </div>
+                    paragraph={paragraph}
+                    currentSentenceIndex={currentSentenceIndex}
+                    isPlaying={isPlaying}
+                    activeSentenceRef={activeSentenceRef}
+                    onSentenceClick={onSentenceClick}
+                  />
                 );
               }
 
