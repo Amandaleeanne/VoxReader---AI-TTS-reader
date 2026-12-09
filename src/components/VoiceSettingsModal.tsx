@@ -273,7 +273,7 @@ export const VoiceSettingsModal: React.FC<VoiceSettingsModalProps> = ({
                   )}
                 </div>
                 <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                  Free AI Neural voices. No API key needed, zero tokens.
+                  Default Free AI Neural voices. No API key needed, zero tokens.
                 </p>
               </button>
 
@@ -299,7 +299,7 @@ export const VoiceSettingsModal: React.FC<VoiceSettingsModalProps> = ({
                   )}
                 </div>
                 <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-                  Google neural speech. Token-cached per sentence.
+                  Google neural speech. Requires your own Gemini API key.
                 </p>
               </button>
 
@@ -396,35 +396,68 @@ export const VoiceSettingsModal: React.FC<VoiceSettingsModalProps> = ({
           )}
 
           {settings.engine === 'gemini' && (
-            <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 mb-2">
-                Gemini Voice Persona
-              </label>
-              <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
-                {GEMINI_VOICES.map((v) => (
-                  <label
-                    key={v.name}
-                    className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-all ${
-                      settings.geminiVoice === v.name
-                        ? 'border-amber-400 bg-amber-50/50 dark:bg-neutral-800 dark:border-amber-500'
-                        : 'border-neutral-200 dark:border-neutral-800 hover:bg-neutral-50 dark:hover:bg-neutral-800/40'
+            <div className="space-y-4">
+              <div className="p-3 rounded-xl bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200/80 dark:border-amber-900/50 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-semibold text-neutral-800 dark:text-neutral-200 flex items-center gap-1.5">
+                    <Key className="w-3.5 h-3.5 text-amber-500" />
+                    <span>Gemini API Key</span>
+                  </label>
+                  <span
+                    className={`text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded ${
+                      settings.customGeminiKey?.trim()
+                        ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-amber-200/80 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200'
                     }`}
                   >
-                    <input
-                      type="radio"
-                      name="geminiVoice"
-                      checked={settings.geminiVoice === v.name}
-                      onChange={() => handleGeminiVoiceChange(v.name)}
-                      className="mt-0.5 text-amber-600 focus:ring-amber-500"
-                    />
-                    <div className="flex-1">
-                      <div className="text-xs font-semibold text-neutral-800 dark:text-neutral-200">
-                        {v.title}
+                    {settings.customGeminiKey?.trim() ? 'Key Entered' : 'Required'}
+                  </span>
+                </div>
+                <input
+                  type="password"
+                  placeholder="Enter your Gemini API key (AIza...)"
+                  value={settings.customGeminiKey || ''}
+                  onChange={(e) => {
+                    setPreviewError(null);
+                    onUpdateSettings({ ...settings, customGeminiKey: e.target.value });
+                  }}
+                  className="w-full px-3 py-2 text-xs bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500 dark:text-white"
+                />
+                <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                  No shared Gemini key is included. Enter your own key to use Gemini voices, or use EdgeTTS for free without a key.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 mb-2">
+                  Gemini Voice Persona
+                </label>
+                <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                  {GEMINI_VOICES.map((v) => (
+                    <label
+                      key={v.name}
+                      className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition-all ${
+                        settings.geminiVoice === v.name
+                          ? 'border-amber-400 bg-amber-50/50 dark:bg-neutral-800 dark:border-amber-500'
+                          : 'border-neutral-200 dark:border-neutral-800 hover:bg-neutral-50 dark:hover:bg-neutral-800/40'
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="geminiVoice"
+                        checked={settings.geminiVoice === v.name}
+                        onChange={() => handleGeminiVoiceChange(v.name)}
+                        className="mt-0.5 text-amber-600 focus:ring-amber-500"
+                      />
+                      <div className="flex-1">
+                        <div className="text-xs font-semibold text-neutral-800 dark:text-neutral-200">
+                          {v.title}
+                        </div>
+                        <div className="text-[11px] text-neutral-500 dark:text-neutral-400">{v.desc}</div>
                       </div>
-                      <div className="text-[11px] text-neutral-500 dark:text-neutral-400">{v.desc}</div>
-                    </div>
-                  </label>
-                ))}
+                    </label>
+                  ))}
+                </div>
               </div>
             </div>
           )}
@@ -543,13 +576,16 @@ export const VoiceSettingsModal: React.FC<VoiceSettingsModalProps> = ({
 
                 <div>
                   <label className="block text-[11px] font-semibold text-neutral-600 dark:text-neutral-300 mb-1">
-                    Gemini API Key Override (Optional)
+                    Gemini API Key (for Gemini 3.8 voices)
                   </label>
                   <input
                     type="password"
-                    placeholder="Defaults to auto-injected server key"
+                    placeholder="AIza..."
                     value={settings.customGeminiKey || ''}
-                    onChange={(e) => onUpdateSettings({ ...settings, customGeminiKey: e.target.value })}
+                    onChange={(e) => {
+                      setPreviewError(null);
+                      onUpdateSettings({ ...settings, customGeminiKey: e.target.value });
+                    }}
                     className="w-full px-3 py-1.5 text-xs bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-700 rounded-lg"
                   />
                 </div>

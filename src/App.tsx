@@ -29,7 +29,7 @@ import {
 import { AlertCircle, CheckCircle, Info } from 'lucide-react';
 
 const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
-  engine: 'gemini',
+  engine: 'edgetts',
   geminiVoice: 'Kore',
   edgeVoice: 'en-US-AriaNeural',
   webSpeechVoiceURI: '',
@@ -56,9 +56,13 @@ const DEFAULT_DISPLAY_SETTINGS: DisplaySettings = {
 
 export default function App() {
   // Voice & Display settings
-  const [voiceSettings, setVoiceSettings] = useState<VoiceSettings>(() =>
-    getSettings<VoiceSettings>(SETTINGS_KEY, DEFAULT_VOICE_SETTINGS)
-  );
+  const [voiceSettings, setVoiceSettings] = useState<VoiceSettings>(() => {
+    const loaded = getSettings<VoiceSettings>(SETTINGS_KEY, DEFAULT_VOICE_SETTINGS);
+    if (loaded.engine === 'gemini' && !loaded.customGeminiKey?.trim()) {
+      return { ...loaded, engine: 'edgetts' };
+    }
+    return loaded;
+  });
 
   const [displaySettings, setDisplaySettings] = useState<DisplaySettings>(() =>
     getSettings<DisplaySettings>(DISPLAY_KEY, DEFAULT_DISPLAY_SETTINGS)
@@ -195,6 +199,9 @@ export default function App() {
       },
       onError: (errMsg) => {
         showToast(errMsg, 'error');
+        if (/api key/i.test(errMsg)) {
+          setIsVoiceOpen(true);
+        }
       },
       onFinish: () => {
         showToast('Finished reading document.', 'success');

@@ -9,7 +9,7 @@ import net from "net";
 import { GoogleGenAI } from "@google/genai";
 import { createServer as createViteServer } from "vite";
 import WebSocket from "ws";
-import { randomBytes } from "crypto";
+import { createHash, randomBytes } from "crypto";
 import { generateSecMsGecToken, TRUSTED_CLIENT_TOKEN, CHROMIUM_FULL_VERSION } from "node-edge-tts/dist/drm.js";
 
 dotenv.config();
@@ -19,11 +19,6 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 app.use(express.json({ limit: "50mb" }));
-
-// Shared default GoogleGenAI client
-const defaultAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY || "",
-});
 
 const VALID_GEMINI_VOICES = ["Kore", "Puck", "Fenrir", "Charon", "Zephyr"] as const;
 
@@ -208,88 +203,100 @@ function setCachedAudio(key: string, audioBase64: string, mimeType: string) {
 app.get("/api/health", (_req, res) => {
   res.json({
     status: "ok",
-    hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
+    requiresGeminiKey: true,
     geminiVoices: VALID_GEMINI_VOICES,
     edgeVoices: EDGE_VOICES,
   });
 });
 
-// Endpoint: Generate Speech via Gemini 3.8 Flash Lite TTS with automatic EdgeTTS seamless fallback
+// Endpoint: Generate Speech via Gemini 3.8 Flash Lite TTS (Requires user-provided Gemini API key)
 app.post("/api/tts/gemini", async (req, res) => {
-  const { text, voice } = req.body;
-  if (!text || typeof text !== "string" || !text.trim()) {
-    return res.status(400).json({ error: "Text is required for TTS generation." });
-  }
+  try {
+    const userKey = (req.headers["x-gemini-key"] as string) || req.body?.apiKey;
+    if (!userKey || typeof userKey !== "string" || !userKey.trim()) {
+      return res.status(401).json({
+        error: "A Gemini API key is required to use Gemini voices. Add your key in Voice Settings.",
+      });
+    }
 
-  const customKey = (req.headers["x-gemini-key"] as string) || "";
-  const activeKey = customKey.trim() || process.env.GEMINI_API_KEY;
-  const selectedVoice = VALID_GEMINI_VOICES.includes(voice) ? voice : "Kore";
-  const cleanText = text.trim().slice(0, 3000);
+    const { text, voice } = req.body || {};
+    if (!text || typeof text !== "string" || !text.trim()) {
+      return res.status(400).json({ error: "Text is required for TTS generation." });
+    }
 
-  const cacheKey = `gemini:${selectedVoice}:${cleanText}`;
-  const cached = getCachedAudio(cacheKey);
-  if (cached) {
-    return res.json({
-      audioBase64: cached.audioBase64,
-      mimeType: cached.mimeType,
-      voice: selectedVoice,
+    const trimmedKey = userKey.trim();
+    const keyDigest = createHash("sha256").update(trimmedKey).digest("hex").slice(0, 12);
+    const selectedVoice = VALID_GEMINI_VOICES.includes(voice) ? voice : "Kore";
+    const cleanText = text.trim().slice(0, 3000);
+
+    const cacheKey = `gemini:${keyDigest}:${selectedVoice}:${cleanText}`;
+    const cached = getCachedAudio(cacheKey);
+    if (cached) {
+      return res.json({
+        audioBase64: cached.audioBase64,
+        mimeType: cached.mimeType,
+        voice: selectedVoice,
+      });
+    }
+
+    const aiClient = new GoogleGenAI({
+      apiKey: trimmedKey,
+      httpOptions: {
+        headers: {
+          "User-Agent": "aistudio-build",
+        },
+      },
     });
-  }
 
-  // If Gemini API key is available, try Gemini first
-  if (activeKey) {
-    try {
-      const aiClient = customKey.trim()
-        ? new GoogleGenAI({ apiKey: customKey.trim() })
-        : defaultAi;
-
-      const response = await aiClient.models.generateContent({
-        model: "gemini-3.8-flash-lite-tts",
-        contents: [
-          {
-            role: "user",
-            parts: [{ text: cleanText }],
-          },
-        ],
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: selectedVoice },
-            },
+    const response = await aiClient.models.generateContent({
+      model: "gemini-3.8-flash-lite-tts",
+      contents: [
+        {
+          role: "user",
+          parts: [{ text: cleanText }],
+        },
+      ],
+      config: {
+        responseModalities: ["AUDIO"],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: { voiceName: selectedVoice },
           },
         },
-      });
-
-      const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-      if (base64Audio) {
-        setCachedAudio(cacheKey, base64Audio, "audio/wav");
-        return res.json({
-          audioBase64: base64Audio,
-          mimeType: "audio/wav",
-          voice: selectedVoice,
-        });
-      }
-    } catch (geminiError: any) {
-      console.warn("Gemini TTS quota or network error, falling back seamlessly to EdgeTTS:", geminiError?.message || geminiError);
-    }
-  }
-
-  // Automatic high-speed fallback to EdgeTTS so the user NEVER experiences long loading or failure
-  try {
-    const edgeBuffer = await synthesizeEdgeDirect(cleanText, "en-US-AriaNeural", 6000);
-    const base64 = edgeBuffer.toString("base64");
-    setCachedAudio(cacheKey, base64, "audio/mp3");
-    return res.json({
-      audioBase64: base64,
-      mimeType: "audio/mp3",
-      voice: "Aria (Fallback)",
-      isFallback: true,
+      },
     });
-  } catch (fbErr: any) {
-    console.error("Both Gemini and EdgeTTS fallback failed:", fbErr);
-    return res.status(500).json({
-      error: "Unable to generate speech. Please check your internet connection or switch to Offline Speech.",
+
+    const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    if (!base64Audio) {
+      return res.status(502).json({
+        error: "Gemini TTS did not return audio data. Please try again.",
+      });
+    }
+
+    setCachedAudio(cacheKey, base64Audio, "audio/wav");
+    return res.json({
+      audioBase64: base64Audio,
+      mimeType: "audio/wav",
+      voice: selectedVoice,
+    });
+  } catch (geminiError: any) {
+    const rawMsg = geminiError?.message || "";
+    const status = geminiError?.status || geminiError?.statusCode;
+    const isAuthError =
+      status === 400 ||
+      status === 401 ||
+      status === 403 ||
+      /API_KEY_INVALID|API key not valid|PERMISSION_DENIED|UNAUTHENTICATED|invalid.*api.?key/i.test(rawMsg);
+
+    if (isAuthError) {
+      return res.status(401).json({
+        error: "Invalid Gemini API key or access denied. Please check your Gemini API key in Voice Settings.",
+      });
+    }
+
+    console.warn("Gemini TTS error:", rawMsg || geminiError);
+    return res.status(502).json({
+      error: rawMsg || "Failed to generate Gemini TTS speech.",
     });
   }
 });
@@ -353,41 +360,6 @@ app.post("/api/tts/edge", async (req, res) => {
         }
       } catch {
         // ignore retry error
-      }
-    }
-
-    // High-speed fallback to Gemini neural TTS if Edge service is unreachable and key is configured
-    if (cleanText && Boolean(process.env.GEMINI_API_KEY?.trim())) {
-      try {
-        const geminiVoiceMap: Record<string, string> = {
-          "en-US-AriaNeural": "Kore",
-          "en-US-GuyNeural": "Fenrir",
-          "en-US-JennyNeural": "Zephyr",
-          "en-GB-SoniaNeural": "Charon",
-          "en-GB-RyanNeural": "Puck",
-        };
-        const fallbackVoice = geminiVoiceMap[selectedVoice] || "Kore";
-        const aiResponse = await defaultAi.models.generateContent({
-          model: "gemini-3.8-flash-lite-tts",
-          contents: [{ role: "user", parts: [{ text: cleanText }] }],
-          config: {
-            responseModalities: ["AUDIO"],
-            speechConfig: {
-              voiceConfig: { prebuiltVoiceConfig: { voiceName: fallbackVoice } },
-            },
-          },
-        });
-        const part = aiResponse.candidates?.[0]?.content?.parts?.[0];
-        const base64Audio = part?.inlineData?.data;
-        if (base64Audio && !res.writableEnded) {
-          return res.json({
-            audioBase64: base64Audio,
-            mimeType: part?.inlineData?.mimeType || "audio/wav",
-            voice: selectedVoice,
-          });
-        }
-      } catch {
-        // ignore fallback error
       }
     }
 

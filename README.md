@@ -69,11 +69,10 @@ cp .env.example .env
 
 | Variable | Required | Description |
 | --- | --- | --- |
-| `GEMINI_API_KEY` | No | Server-side default key for Gemini TTS. Without it, users can still use EdgeTTS, offline Web Speech, or enter their own key in Voice Settings. |
 | `PORT` | No | Port the server listens on. Defaults to `3000`. |
 | `NODE_ENV` | No | Set to `production` to serve the built `dist/` folder instead of the Vite dev server. |
 
-> EdgeTTS and Web Speech need no keys at all, so the app works out of the box.
+> EdgeTTS (the default reader) and Web Speech need no keys at all, so the app works out of the box. Users who want Gemini voices enter their own Gemini API key in Voice Settings.
 
 ### Run in development
 

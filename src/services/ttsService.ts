@@ -206,7 +206,10 @@ export class TTSController {
       this.settings.edgeVoice !== newSettings.edgeVoice ||
       this.settings.openAIVoice !== newSettings.openAIVoice ||
       this.settings.elevenLabsVoiceId !== newSettings.elevenLabsVoiceId ||
-      this.settings.webSpeechVoiceURI !== newSettings.webSpeechVoiceURI;
+      this.settings.webSpeechVoiceURI !== newSettings.webSpeechVoiceURI ||
+      this.settings.customGeminiKey !== newSettings.customGeminiKey ||
+      this.settings.customOpenAIKey !== newSettings.customOpenAIKey ||
+      this.settings.customElevenLabsKey !== newSettings.customElevenLabsKey;
     const rateChanged = this.settings.rate !== newSettings.rate;
 
     this.settings = newSettings;
@@ -528,11 +531,18 @@ export class TTSController {
         headers['x-elevenlabs-key'] = this.settings.customElevenLabsKey.trim();
       }
     } else {
-      // Gemini
-      body.voice = this.settings.geminiVoice;
-      if (this.settings.customGeminiKey) {
-        headers['x-gemini-key'] = this.settings.customGeminiKey.trim();
+      // Gemini requires a user-provided API key
+      const geminiKey = this.settings.customGeminiKey?.trim();
+      if (!geminiKey) {
+        const keyErr: any = new Error(
+          'A Gemini API key is required to use Gemini voices. Add your key in Voice Settings.'
+        );
+        keyErr.status = 401;
+        keyErr.requiresApiKey = true;
+        throw keyErr;
       }
+      body.voice = this.settings.geminiVoice;
+      headers['x-gemini-key'] = geminiKey;
     }
 
     const fetchPromise = (async () => {
@@ -552,7 +562,12 @@ export class TTSController {
 
         if (!res.ok) {
           const errData = await res.json().catch(() => ({}));
-          throw new Error(errData.error || `TTS request failed with status ${res.status}`);
+          const httpErr: any = new Error(errData.error || `TTS request failed with status ${res.status}`);
+          httpErr.status = res.status;
+          if (res.status === 401 || res.status === 403) {
+            httpErr.requiresApiKey = true;
+          }
+          throw httpErr;
         }
 
         const data = await res.json();
@@ -565,10 +580,17 @@ export class TTSController {
         this.setCachedAudioUrl(cacheKey, audioUrl);
         return audioUrl;
       } catch (err: any) {
-        if (err.name === 'AbortError' || signal.aborted || this.currentGenerationId !== currentGen) {
+        if (
+          err.name === 'AbortError' ||
+          signal.aborted ||
+          this.currentGenerationId !== currentGen ||
+          err.requiresApiKey ||
+          err.status === 401 ||
+          err.status === 403
+        ) {
           throw err;
         }
-        // If Gemini hit quota or failed, automatically fall back to EdgeTTS (only if still active session!)
+        // If Gemini hit quota or transient network failure (with a valid key), fall back to EdgeTTS
         if (this.settings.engine === 'gemini' && !signal.aborted && this.currentGenerationId === currentGen) {
           try {
             const edgeRes = await fetch('/api/tts/edge', {
@@ -753,11 +775,18 @@ export class TTSController {
         audioUrl = await this.fetchAudioUrl(sentence);
       } catch (err: any) {
         this.isBuffering = false;
-        this.notifyState();
         if (err.name === 'AbortError' || this.currentGenerationId !== currentGen || !this.isPlaying) {
+          this.notifyState();
           // Document switched or playback cancelled: exit cleanly with no error
           return;
         }
+        if (err.requiresApiKey || err.status === 401 || err.status === 403) {
+          this.isPlaying = false;
+          this.notifyState();
+          this.callbacks.onError?.(err.message || 'An API key is required for this voice engine. Add your key in Voice Settings.');
+          return;
+        }
+        this.notifyState();
         console.warn('Server TTS failed, falling back to Web Speech:', err);
         this.playViaWebSpeech(sentence, true);
         return;
