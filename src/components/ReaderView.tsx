@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { ArticleDocument, DisplaySettings, SentenceItem, WordToken, TocItem, ParagraphItem } from '../types';
-import { tokenizeWords, decodeHtmlAndNormalizeQuotes, extractLinkFromToken } from '../utils/textParser';
+import { tokenizeWords, decodeHtmlAndNormalizeQuotes, extractLinkFromToken, isSafeHttpUrl } from '../utils/textParser';
 import { isTruthValueToken } from '../utils/tableDetector';
 import { containsMath, splitTextWithMath } from '../utils/mathUtils';
 import { MathView } from './MathView';
@@ -81,20 +81,24 @@ function renderCellMarkdown(text: string, onNavigate?: (url: string) => void): R
       // Link: [label](url)
       const label = match[2];
       const url = match[3];
-      parts.push(
-        <a
-          key={`l-${match.index}`}
-          href={url}
-          onClick={(e) => {
-            e.preventDefault();
-            onNavigate?.(url);
-          }}
-          className="text-sky-600 dark:text-sky-400 hover:underline font-medium inline-flex items-center gap-0.5"
-        >
-          <span>{label}</span>
-          <ExternalLink className="w-3 h-3 inline opacity-70" />
-        </a>
-      );
+      if (isSafeHttpUrl(url)) {
+        parts.push(
+          <a
+            key={`l-${match.index}`}
+            href={url}
+            onClick={(e) => {
+              e.preventDefault();
+              onNavigate?.(url);
+            }}
+            className="text-sky-600 dark:text-sky-400 hover:underline font-medium inline-flex items-center gap-0.5"
+          >
+            <span>{label}</span>
+            <ExternalLink className="w-3 h-3 inline opacity-70" />
+          </a>
+        );
+      } else {
+        parts.push(<span key={`l-${match.index}`}>{label}</span>);
+      }
     } else if (match[4] || match[5]) {
       // Display Math: $$...$$ or \[...\]
       const latex = (match[4] || match[5]).trim();
@@ -216,10 +220,24 @@ const ReaderTableBlock: React.FC<ReaderTableBlockProps> = ({
     for (const r of rows) {
       md += `| ${r.join(' | ')} |\n`;
     }
-    navigator.clipboard?.writeText(md).then(() => {
+    const markCopied = () => {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
-    });
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(md).then(markCopied).catch(() => {
+        try {
+          const ta = window.document.createElement('textarea');
+          ta.value = md;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          window.document.body.appendChild(ta);
+          ta.select();
+          if (window.document.execCommand('copy')) markCopied();
+          ta.remove();
+        } catch {}
+      });
+    }
   };
 
   return (
@@ -571,10 +589,24 @@ const ReaderMathBlock: React.FC<ReaderMathBlockProps> = ({
 
   const handleCopy = (e: React.MouseEvent) => {
     e.stopPropagation();
-    navigator.clipboard?.writeText(problemText).then(() => {
+    const markCopied = () => {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
-    });
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(problemText).then(markCopied).catch(() => {
+        try {
+          const ta = window.document.createElement('textarea');
+          ta.value = problemText;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          window.document.body.appendChild(ta);
+          ta.select();
+          if (window.document.execCommand('copy')) markCopied();
+          ta.remove();
+        } catch {}
+      });
+    }
   };
 
   const renderFormulaOrProblemText = () => {
@@ -790,13 +822,25 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [tocSearch, setTocSearch] = useState('');
   const [isTocDrawerOpen, setIsTocDrawerOpen] = useState(false);
 
-  // Jump directly to a Table of Contents entry
+  // Jump directly to a Table of Contents entry (resolving next visible content if target is a hidden page-break)
   const handleTocClick = (item: TocItem) => {
     let targetSentence = item.targetSentenceIndex;
-    if (targetSentence === undefined && item.targetParagraphIndex !== undefined) {
-      const p = document.paragraphs[item.targetParagraphIndex];
-      if (p && p.sentences.length > 0) {
-        targetSentence = p.sentences[0].globalIndex;
+    let resolvedParagraphIdx = item.targetParagraphIndex;
+
+    if (targetSentence === undefined && resolvedParagraphIdx !== undefined) {
+      for (let idx = resolvedParagraphIdx; idx < document.paragraphs.length; idx++) {
+        const p = document.paragraphs[idx];
+        if (p.blockType === 'page-break' && !displaySettings.showPageBreaks) {
+          continue;
+        }
+        resolvedParagraphIdx = idx;
+        if (p.sentences.length > 0) {
+          targetSentence = p.sentences[0].globalIndex;
+          break;
+        }
+        if (p.blockType === 'page-break') {
+          break;
+        }
       }
     }
 
@@ -812,8 +856,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       return;
     }
 
-    if (item.targetParagraphIndex !== undefined) {
-      const p = document.paragraphs[item.targetParagraphIndex];
+    if (resolvedParagraphIdx !== undefined) {
+      const p = document.paragraphs[resolvedParagraphIdx];
       if (p) {
         const pEl = window.document.getElementById(p.id);
         if (pEl) {

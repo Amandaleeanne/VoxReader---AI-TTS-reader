@@ -111,13 +111,29 @@ export default function App() {
     return buildDocumentHashTable(savedArticles);
   }, [savedArticles]);
 
-  // TTS Controller Ref
+  // TTS Controller Ref & Lifecycle Refs
   const ttsControllerRef = useRef<TTSController | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const autoPlayTimerRef = useRef<number | null>(null);
+  const navAbortControllerRef = useRef<AbortController | null>(null);
+  const navRequestIdRef = useRef<number>(0);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      if (autoPlayTimerRef.current !== null) window.clearTimeout(autoPlayTimerRef.current);
+      if (navAbortControllerRef.current) navAbortControllerRef.current.abort();
+    };
+  }, []);
 
   // Show Toast
   const showToast = useCallback((message: string, type: 'info' | 'success' | 'error' = 'info') => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
     setNotification({ message, type });
-    setTimeout(() => {
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
       setNotification((curr) => (curr?.message === message ? null : curr));
     }, 4000);
   }, []);
@@ -245,11 +261,13 @@ export default function App() {
   }, []);
 
   const handleJumpToSentence = (index: number) => {
+    currentSentenceIndexRef.current = index;
     setCurrentSentenceIndex(index);
     ttsControllerRef.current?.jumpToSentence(index, true);
   };
 
   const handleScrub = (index: number) => {
+    currentSentenceIndexRef.current = index;
     setCurrentSentenceIndex(index);
     ttsControllerRef.current?.jumpToSentence(index, isPlaying);
   };
@@ -259,12 +277,9 @@ export default function App() {
     newDoc: ArticleDocument,
     options?: { allowDuplicate?: boolean }
   ) => {
-    // 1. Immediately send stop signal to active TTS stream before switching documents
-    ttsControllerRef.current?.stop();
-
     const sanitized = sanitizeStoredArticle(newDoc);
 
-    // 2. Perform fast O(1) hash table lookup to detect identical files
+    // 1. Perform fast O(1) hash table lookup BEFORE stopping active playback so Cancel doesn't disrupt current reading
     if (!options?.allowDuplicate) {
       const existingDuplicate = findDuplicateDocument(sanitized, documentHashTable);
       if (existingDuplicate) {
@@ -276,6 +291,18 @@ export default function App() {
         return;
       }
     }
+
+    // 2. Cancel any pending timers/fetches and stop active TTS stream when actually switching documents
+    if (autoPlayTimerRef.current !== null) {
+      window.clearTimeout(autoPlayTimerRef.current);
+      autoPlayTimerRef.current = null;
+    }
+    if (navAbortControllerRef.current) {
+      navAbortControllerRef.current.abort();
+      navAbortControllerRef.current = null;
+    }
+    navRequestIdRef.current++;
+    ttsControllerRef.current?.stop();
 
     currentSentenceIndexRef.current = 0;
     setDocument(sanitized);
@@ -296,8 +323,12 @@ export default function App() {
 
     // Autoplay is a toggleable feature: only begin playback if user enabled autoPlayOnDocumentLoad
     if (voiceSettings.autoPlayOnDocumentLoad && sanitized.totalSentences > 0) {
-      setTimeout(() => {
-        ttsControllerRef.current?.jumpToSentence(0, true);
+      const targetDocId = sanitized.id;
+      autoPlayTimerRef.current = window.setTimeout(() => {
+        autoPlayTimerRef.current = null;
+        if (documentRef.current.id === targetDocId) {
+          ttsControllerRef.current?.jumpToSentence(0, true);
+        }
       }, 150);
     }
   };
@@ -345,6 +376,16 @@ export default function App() {
 
   // Select document from Library
   const handleSelectFromLibrary = (article: ArticleDocument, startSentenceIndex: number = 0) => {
+    if (autoPlayTimerRef.current !== null) {
+      window.clearTimeout(autoPlayTimerRef.current);
+      autoPlayTimerRef.current = null;
+    }
+    if (navAbortControllerRef.current) {
+      navAbortControllerRef.current.abort();
+      navAbortControllerRef.current = null;
+    }
+    navRequestIdRef.current++;
+
     // 1. Immediately send stop signal to active TTS stream before switching documents
     ttsControllerRef.current?.stop();
 
@@ -359,15 +400,26 @@ export default function App() {
 
     // Autoplay is a toggleable feature: only begin playback if user enabled autoPlayOnDocumentLoad
     if (voiceSettings.autoPlayOnDocumentLoad && sanitized.totalSentences > 0) {
-      setTimeout(() => {
-        ttsControllerRef.current?.jumpToSentence(startSentenceIndex, true);
+      const targetDocId = sanitized.id;
+      autoPlayTimerRef.current = window.setTimeout(() => {
+        autoPlayTimerRef.current = null;
+        if (documentRef.current.id === targetDocId) {
+          ttsControllerRef.current?.jumpToSentence(startSentenceIndex, true);
+        }
       }, 150);
     }
   };
 
   // Navigate to an in-text hyperlink or documentation next/prev button
   const handleNavigateToUrl = async (url: string) => {
-    // 1. Immediately send stop signal to active TTS stream before navigating
+    if (navAbortControllerRef.current) {
+      navAbortControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    navAbortControllerRef.current = controller;
+    const reqId = ++navRequestIdRef.current;
+
+    // Immediately send stop signal to active TTS stream before navigating
     ttsControllerRef.current?.stop();
     showToast(`Loading "${url}"...`, 'info');
     try {
@@ -375,7 +427,10 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url }),
+        signal: controller.signal,
       });
+
+      if (navRequestIdRef.current !== reqId) return;
 
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
@@ -383,11 +438,13 @@ export default function App() {
       }
 
       const data = await res.json();
+      if (navRequestIdRef.current !== reqId) return;
 
       // If hyperlink pointed to a PDF or ePub file, parse and load it into library
       if (data.isBinaryFile) {
         showToast(`Loading and parsing ${data.fileType.toUpperCase()} file...`, 'info');
         const newDoc = await processBinaryFileResponse(data);
+        if (navRequestIdRef.current !== reqId) return;
         await handleDocumentLoaded(newDoc);
         return;
       }
@@ -406,13 +463,24 @@ export default function App() {
 
       await handleDocumentLoaded(newDoc);
     } catch (err: any) {
+      if (err?.name === 'AbortError' || navRequestIdRef.current !== reqId) return;
       showToast(err.message || 'Failed to open link.', 'error');
+    } finally {
+      if (navRequestIdRef.current === reqId) {
+        navAbortControllerRef.current = null;
+      }
     }
   };
 
   // Save current document to storage explicitly
   const handleSaveCurrentDocument = async () => {
-    await saveArticleToStorage(document);
+    const docWithProgress: ArticleDocument = {
+      ...document,
+      lastReadSentenceIndex: currentSentenceIndexRef.current,
+      lastOpenedAt: Date.now(),
+    };
+    setDocument(docWithProgress);
+    await saveArticleToStorage(docWithProgress);
     const updatedList = await getAllArticlesFromStorage();
     setSavedArticles(updatedList);
     showToast('Saved to your offline library.', 'success');

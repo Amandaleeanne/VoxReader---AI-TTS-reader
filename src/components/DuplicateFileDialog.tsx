@@ -36,6 +36,11 @@ export const DuplicateFileDialog: React.FC<DuplicateFileDialogProps> = ({
       if (e.key === 'Escape') {
         onCancel();
       } else if (e.key === 'Enter' && existingDoc) {
+        const target = e.target as HTMLElement | null;
+        if (target && ['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA'].includes(target.tagName)) {
+          return;
+        }
+        e.preventDefault();
         onSwitchToExisting(existingDoc);
       }
     };

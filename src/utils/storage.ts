@@ -182,14 +182,26 @@ export function sanitizeStoredArticle(doc: ArticleDocument): ArticleDocument {
           changed = true;
         }
 
-        const textHasEntities = /&(?:#\s*\d+|#x[0-9a-f]+|[a-z]+);?|822[01];?|821[67];?|[¼ðÞþ]|2\s*\^\s*n\b|2\s*n\s+possible/i.test(currentSentenceText);
+        const textHasEntities = /&(?:#\s*\d+|#x[0-9a-f]+|[a-z]+);?|822[01];?|821[67];?|2\s*\^\s*n\b|2\s*n\s+possible/i.test(currentSentenceText);
         if (textHasEntities) {
           currentSentenceText = decodeHtmlAndNormalizeQuotes(currentSentenceText);
           changed = true;
         }
 
+        if (doc.fileType === 'pdf' && /[¼ðÞþ¨]/.test(currentSentenceText)) {
+          currentSentenceText = currentSentenceText
+            .replace(/¼/g, '=')
+            .replace(/ð/g, '(')
+            .replace(/Þ/g, ')')
+            .replace(/þ/g, '+')
+            .replace(/¨/g, '¯');
+          changed = true;
+        }
+
+        const textWasModified = currentSentenceText !== s.text;
         const textHasPunctuation = /[.?!]/.test(currentSentenceText);
         const wordsMissingPunctuation =
+          textWasModified ||
           !s.words ||
           s.words.length === 0 ||
           textHasEntities ||
@@ -220,9 +232,16 @@ export function sanitizeStoredArticle(doc: ArticleDocument): ArticleDocument {
   return doc;
 }
 
+let cachedDbPromise: Promise<IDBDatabase> | null = null;
+
 function openDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (cachedDbPromise) {
+    return cachedDbPromise;
+  }
+
+  cachedDbPromise = new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
+      cachedDbPromise = null;
       return reject(new Error('IndexedDB not supported'));
     }
 
@@ -238,9 +257,24 @@ function openDB(): Promise<IDBDatabase> {
       }
     };
 
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onclose = () => {
+        cachedDbPromise = null;
+      };
+      db.onversionchange = () => {
+        db.close();
+        cachedDbPromise = null;
+      };
+      resolve(db);
+    };
+    request.onerror = () => {
+      cachedDbPromise = null;
+      reject(request.error);
+    };
   });
+
+  return cachedDbPromise;
 }
 
 /**
@@ -313,18 +347,22 @@ export async function getAllArticlesFromStorage(): Promise<ArticleDocument[]> {
  * Delete an article from storage.
  */
 export async function deleteArticleFromStorage(id: string): Promise<void> {
+  if (typeof localStorage !== 'undefined') {
+    localStorage.removeItem(`vox_doc_${id}`);
+  }
   try {
     const db = await openDB();
     return new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
-      const req = store.delete(id);
+      store.delete(id);
 
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
   } catch {
-    localStorage.removeItem(`vox_doc_${id}`);
+    // Already cleaned localStorage above
   }
 }
 
@@ -368,24 +406,39 @@ export async function updateArticleProgress(id: string, sentenceIndex: number): 
 export async function toggleArticleFavorite(id: string): Promise<boolean> {
   try {
     const db = await openDB();
-    return new Promise((resolve) => {
+    return await new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
       const getReq = store.get(id);
+      let nextFavorite = false;
 
       getReq.onsuccess = () => {
         const doc: ArticleDocument = getReq.result;
         if (doc) {
           doc.favorite = !doc.favorite;
+          nextFavorite = doc.favorite;
           store.put(doc);
-          resolve(doc.favorite);
-        } else {
-          resolve(false);
         }
       };
-      getReq.onerror = () => resolve(false);
+      tx.oncomplete = () => resolve(nextFavorite);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
     });
   } catch {
+    if (typeof localStorage !== 'undefined') {
+      const key = `vox_doc_${id}`;
+      const raw = localStorage.getItem(key);
+      if (raw) {
+        try {
+          const doc = JSON.parse(raw);
+          doc.favorite = !doc.favorite;
+          localStorage.setItem(key, JSON.stringify(doc));
+          return doc.favorite;
+        } catch {
+          return false;
+        }
+      }
+    }
     return false;
   }
 }
@@ -409,7 +462,19 @@ export function saveSettings<T>(key: string, settings: T) {
 export function getSettings<T>(key: string, defaultValue: T): T {
   try {
     const item = localStorage.getItem(key);
-    return item ? JSON.parse(item) : defaultValue;
+    if (!item) return defaultValue;
+    const parsed = JSON.parse(item);
+    if (
+      defaultValue &&
+      typeof defaultValue === 'object' &&
+      !Array.isArray(defaultValue) &&
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed)
+    ) {
+      return { ...defaultValue, ...parsed };
+    }
+    return parsed ?? defaultValue;
   } catch {
     return defaultValue;
   }

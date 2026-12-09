@@ -4,6 +4,8 @@ import path from "path";
 import os from "os";
 import fs from "fs";
 import { fileURLToPath } from "url";
+import dns from "dns/promises";
+import net from "net";
 import { GoogleGenAI } from "@google/genai";
 import { createServer as createViteServer } from "vite";
 import WebSocket from "ws";
@@ -49,9 +51,15 @@ async function synthesizeEdgeDirect(
 ): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     let finished = false;
+    let settled = false;
     let ws: WebSocket | null = null;
     let timeoutId: NodeJS.Timeout | null = null;
     const chunks: Buffer[] = [];
+
+    const onAbort = () => {
+      cleanup();
+      safeReject(new Error("EdgeTTS request aborted by client"));
+    };
 
     const cleanup = () => {
       if (finished) return;
@@ -59,6 +67,9 @@ async function synthesizeEdgeDirect(
       if (timeoutId) {
         clearTimeout(timeoutId);
         timeoutId = null;
+      }
+      if (abortSignal) {
+        abortSignal.removeEventListener("abort", onAbort);
       }
       if (ws) {
         try {
@@ -74,23 +85,33 @@ async function synthesizeEdgeDirect(
       }
     };
 
+    const safeResolve = (buf: Buffer) => {
+      if (settled) return;
+      settled = true;
+      resolve(buf);
+    };
+
+    const safeReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
     if (abortSignal?.aborted) {
-      return reject(new Error("EdgeTTS request aborted by client"));
+      return safeReject(new Error("EdgeTTS request aborted by client"));
     }
 
     if (abortSignal) {
-      abortSignal.addEventListener("abort", () => {
-        cleanup();
-        reject(new Error("EdgeTTS request aborted by client"));
-      });
+      abortSignal.addEventListener("abort", onAbort, { once: true });
     }
 
     timeoutId = setTimeout(() => {
       cleanup();
-      reject(new Error("EdgeTTS WebSocket timeout"));
+      safeReject(new Error("EdgeTTS WebSocket timeout"));
     }, timeoutMs);
 
     try {
+      const cleanVoice = (voice || "en-US-AriaNeural").replace(/[^a-zA-Z0-9-]/g, "");
       const url = `wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1?Ocp-Apim-Subscription-Key=${TRUSTED_CLIENT_TOKEN}&Sec-MS-GEC=${generateSecMsGecToken()}&Sec-MS-GEC-Version=1-${CHROMIUM_FULL_VERSION}`;
       ws = new WebSocket(url, {
         origin: "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold",
@@ -110,14 +131,13 @@ async function synthesizeEdgeDirect(
         );
 
         const reqId = randomBytes(16).toString("hex");
-        const cleanVoice = voice || "en-US-AriaNeural";
         const cleanXmlText = text
           .replace(/&/g, "&amp;")
           .replace(/</g, "&lt;")
           .replace(/>/g, "&gt;")
           .replace(/"/g, "&quot;")
           .replace(/'/g, "&apos;");
-        const ssml = `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xmlns:mstts="https://www.w3.org/2001/mstts" xml:lang="en-US"><voice name="${cleanVoice}"><prosody rate="0%" pitch="0%" volume="0%">${cleanXmlText}</prosody></voice></speak>`;
+        const ssml = `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xmlns:mstts="https://www.w3.org/2001/mstts" xml:lang="en-US"><voice name="${cleanVoice || "en-US-AriaNeural"}"><prosody rate="0%" pitch="0%" volume="0%">${cleanXmlText}</prosody></voice></speak>`;
         ws.send(
           `X-RequestId:${reqId}\r\nContent-Type:application/ssml+xml\r\nPath:ssml\r\n\r\n${ssml}`
         );
@@ -138,9 +158,9 @@ async function synthesizeEdgeDirect(
             const resultBuffer = Buffer.concat(chunks);
             cleanup();
             if (resultBuffer.length > 0) {
-              resolve(resultBuffer);
+              safeResolve(resultBuffer);
             } else {
-              reject(new Error("EdgeTTS returned empty audio stream"));
+              safeReject(new Error("EdgeTTS returned empty audio stream"));
             }
           }
         }
@@ -148,7 +168,7 @@ async function synthesizeEdgeDirect(
 
       ws.on("error", (err: any) => {
         cleanup();
-        reject(err);
+        safeReject(err);
       });
 
       ws.on("close", () => {
@@ -156,15 +176,15 @@ async function synthesizeEdgeDirect(
           const resultBuffer = Buffer.concat(chunks);
           cleanup();
           if (resultBuffer.length > 0) {
-            resolve(resultBuffer);
+            safeResolve(resultBuffer);
           } else {
-            reject(new Error("EdgeTTS connection closed prematurely"));
+            safeReject(new Error("EdgeTTS connection closed prematurely"));
           }
         }
       });
     } catch (err) {
       cleanup();
-      reject(err);
+      safeReject(err);
     }
   });
 }
@@ -317,54 +337,58 @@ app.post("/api/tts/edge", async (req, res) => {
   } catch (error: any) {
     if (res.writableEnded) return;
 
+    const cleanText = typeof req.body?.text === "string" ? req.body.text.trim().slice(0, 3000) : "";
+
     // Retry once with default Aria neural voice if another voice failed
-    try {
-      const cleanText = (req.body.text || "").trim().slice(0, 3000);
-      const audioBuffer = await synthesizeEdgeDirect(cleanText, "en-US-AriaNeural", 6000, abortController.signal);
-      if (!res.writableEnded) {
-        const base64Audio = audioBuffer.toString("base64");
-        return res.json({
-          audioBase64: base64Audio,
-          mimeType: "audio/mp3",
-          voice: "en-US-AriaNeural",
-        });
+    if (cleanText && selectedVoice !== "en-US-AriaNeural") {
+      try {
+        const audioBuffer = await synthesizeEdgeDirect(cleanText, "en-US-AriaNeural", 6000, abortController.signal);
+        if (!res.writableEnded) {
+          const base64Audio = audioBuffer.toString("base64");
+          return res.json({
+            audioBase64: base64Audio,
+            mimeType: "audio/mp3",
+            voice: "en-US-AriaNeural",
+          });
+        }
+      } catch {
+        // ignore retry error
       }
-    } catch {
-      // ignore retry error
     }
 
-    // High-speed fallback to Gemini neural TTS if Edge service is unreachable
-    try {
-      const cleanText = (req.body.text || "").trim().slice(0, 3000);
-      const geminiVoiceMap: Record<string, string> = {
-        "en-US-AriaNeural": "Kore",
-        "en-US-GuyNeural": "Fenrir",
-        "en-US-JennyNeural": "Zephyr",
-        "en-GB-SoniaNeural": "Charon",
-        "en-GB-RyanNeural": "Puck",
-      };
-      const fallbackVoice = geminiVoiceMap[selectedVoice] || "Kore";
-      const aiResponse = await defaultAi.models.generateContent({
-        model: "gemini-3.8-flash-lite-tts",
-        contents: [{ role: "user", parts: [{ text: cleanText }] }],
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: { prebuiltVoiceConfig: { voiceName: fallbackVoice } },
+    // High-speed fallback to Gemini neural TTS if Edge service is unreachable and key is configured
+    if (cleanText && Boolean(process.env.GEMINI_API_KEY?.trim())) {
+      try {
+        const geminiVoiceMap: Record<string, string> = {
+          "en-US-AriaNeural": "Kore",
+          "en-US-GuyNeural": "Fenrir",
+          "en-US-JennyNeural": "Zephyr",
+          "en-GB-SoniaNeural": "Charon",
+          "en-GB-RyanNeural": "Puck",
+        };
+        const fallbackVoice = geminiVoiceMap[selectedVoice] || "Kore";
+        const aiResponse = await defaultAi.models.generateContent({
+          model: "gemini-3.8-flash-lite-tts",
+          contents: [{ role: "user", parts: [{ text: cleanText }] }],
+          config: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: { prebuiltVoiceConfig: { voiceName: fallbackVoice } },
+            },
           },
-        },
-      });
-      const part = aiResponse.candidates?.[0]?.content?.parts?.[0];
-      const base64Audio = part?.inlineData?.data;
-      if (base64Audio && !res.writableEnded) {
-        return res.json({
-          audioBase64: base64Audio,
-          mimeType: part?.inlineData?.mimeType || "audio/wav",
-          voice: selectedVoice,
         });
+        const part = aiResponse.candidates?.[0]?.content?.parts?.[0];
+        const base64Audio = part?.inlineData?.data;
+        if (base64Audio && !res.writableEnded) {
+          return res.json({
+            audioBase64: base64Audio,
+            mimeType: part?.inlineData?.mimeType || "audio/wav",
+            voice: selectedVoice,
+          });
+        }
+      } catch {
+        // ignore fallback error
       }
-    } catch {
-      // ignore fallback error
     }
 
     if (!res.writableEnded) {
@@ -378,8 +402,8 @@ app.post("/api/tts/edge", async (req, res) => {
 // Endpoint: Generate Speech via OpenAI TTS (Using user's own OpenAI API key)
 app.post("/api/tts/openai", async (req, res) => {
   try {
-    const userKey = (req.headers["x-openai-key"] as string) || req.body.apiKey;
-    const { text, voice = "alloy", speed = 1.0 } = req.body;
+    const userKey = (req.headers["x-openai-key"] as string) || req.body?.apiKey;
+    const { text, voice = "alloy", speed = 1.0 } = req.body || {};
 
     if (!userKey || typeof userKey !== "string" || !userKey.trim()) {
       return res.status(401).json({
@@ -387,9 +411,11 @@ app.post("/api/tts/openai", async (req, res) => {
       });
     }
 
-    if (!text || !text.trim()) {
+    if (!text || typeof text !== "string" || !text.trim()) {
       return res.status(400).json({ error: "Text is required for OpenAI TTS." });
     }
+
+    const numericSpeed = typeof speed === "number" && Number.isFinite(speed) ? speed : 1.0;
 
     const response = await fetch("https://api.openai.com/v1/audio/speech", {
       method: "POST",
@@ -400,9 +426,10 @@ app.post("/api/tts/openai", async (req, res) => {
       body: JSON.stringify({
         model: "tts-1",
         input: text.trim().slice(0, 3000),
-        voice: voice || "alloy",
-        speed: Math.max(0.25, Math.min(speed, 4.0)),
+        voice: typeof voice === "string" && voice.trim() ? voice.trim() : "alloy",
+        speed: Math.max(0.25, Math.min(numericSpeed, 4.0)),
       }),
+      signal: AbortSignal.timeout(20000),
     });
 
     if (!response.ok) {
@@ -429,8 +456,8 @@ app.post("/api/tts/openai", async (req, res) => {
 // Endpoint: Generate Speech via ElevenLabs TTS (Using user's own ElevenLabs API key)
 app.post("/api/tts/elevenlabs", async (req, res) => {
   try {
-    const userKey = (req.headers["x-elevenlabs-key"] as string) || req.body.apiKey;
-    const { text, voiceId = "21m00Tcm4TlvDq8ikWAM" } = req.body;
+    const userKey = (req.headers["x-elevenlabs-key"] as string) || req.body?.apiKey;
+    const { text, voiceId = "21m00Tcm4TlvDq8ikWAM" } = req.body || {};
 
     if (!userKey || typeof userKey !== "string" || !userKey.trim()) {
       return res.status(401).json({
@@ -438,11 +465,16 @@ app.post("/api/tts/elevenlabs", async (req, res) => {
       });
     }
 
-    if (!text || !text.trim()) {
+    if (!text || typeof text !== "string" || !text.trim()) {
       return res.status(400).json({ error: "Text is required for ElevenLabs TTS." });
     }
 
-    const response = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`, {
+    const cleanVoiceId = typeof voiceId === "string" ? voiceId.trim() : "";
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(cleanVoiceId)) {
+      return res.status(400).json({ error: "Invalid ElevenLabs voice ID format." });
+    }
+
+    const response = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(cleanVoiceId)}`, {
       method: "POST",
       headers: {
         "xi-api-key": userKey.trim(),
@@ -452,6 +484,7 @@ app.post("/api/tts/elevenlabs", async (req, res) => {
         text: text.trim().slice(0, 3000),
         model_id: "eleven_monolingual_v1",
       }),
+      signal: AbortSignal.timeout(20000),
     });
 
     if (!response.ok) {
@@ -467,7 +500,7 @@ app.post("/api/tts/elevenlabs", async (req, res) => {
     return res.json({
       audioBase64: base64Audio,
       mimeType: "audio/mp3",
-      voice: voiceId,
+      voice: cleanVoiceId,
     });
   } catch (error: any) {
     console.error("ElevenLabs TTS Error:", error);
@@ -538,7 +571,162 @@ function decodeHtmlAndNormalizeQuotes(text: string): string {
   return s;
 }
 
-// Endpoint: Proxy binary files (PDF, ePub) with streaming and CORS headers
+function isPrivateOrReservedIp(ip: string): boolean {
+  const clean = ip.replace(/^\[|\]$/g, "").toLowerCase();
+  if (net.isIPv4(clean)) {
+    const parts = clean.split(".").map(Number);
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return true;
+    const [a, b] = parts;
+    if (a === 0) return true; // 0.0.0.0/8
+    if (a === 10) return true; // 10.0.0.0/8
+    if (a === 127) return true; // 127.0.0.0/8 loopback
+    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+    if (a >= 224) return true; // multicast / reserved
+    return false;
+  }
+  if (net.isIPv6(clean)) {
+    if (clean === "::" || clean === "::1") return true;
+    if (clean.startsWith("fe80:") || clean.startsWith("fec0:")) return true;
+    if (clean.startsWith("fc") || clean.startsWith("fd")) return true;
+    if (clean.startsWith("ff")) return true;
+    if (clean.startsWith("::ffff:")) {
+      const mapped = clean.slice(7);
+      if (net.isIPv4(mapped)) return isPrivateOrReservedIp(mapped);
+    }
+    return false;
+  }
+  return true;
+}
+
+async function validateExternalHttpUrl(rawUrl: string): Promise<URL> {
+  const trimmed = rawUrl.trim();
+  const normalized = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ? trimmed : `https://${trimmed}`;
+  const parsed = new URL(normalized);
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Only HTTP and HTTPS URLs are supported.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("URLs containing embedded credentials are not supported.");
+  }
+
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "metadata.google.internal"
+  ) {
+    throw new Error("Cannot fetch internal or local network addresses.");
+  }
+
+  if (net.isIP(host)) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new Error("Cannot fetch private or loopback network addresses.");
+    }
+    return parsed;
+  }
+
+  let resolved: { address: string }[];
+  try {
+    resolved = await dns.lookup(host, { all: true });
+  } catch {
+    throw new Error("Could not resolve host address.");
+  }
+
+  if (!resolved || resolved.length === 0) {
+    throw new Error("Could not resolve host address.");
+  }
+
+  for (const entry of resolved) {
+    if (isPrivateOrReservedIp(entry.address)) {
+      throw new Error("Target host resolves to a restricted network address.");
+    }
+  }
+
+  return parsed;
+}
+
+async function fetchExternalWithSafeRedirects(
+  initialUrl: URL,
+  headers: Record<string, string>,
+  timeoutMs: number
+): Promise<{ response: globalThis.Response; finalUrl: URL }> {
+  let currentUrl = initialUrl;
+  const maxRedirects = 5;
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const response = await fetch(currentUrl.toString(), {
+      headers,
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+      if (!location) {
+        throw new Error(`Invalid redirect response (HTTP ${response.status}).`);
+      }
+      if (hop === maxRedirects) {
+        throw new Error("Too many redirects while fetching URL.");
+      }
+      const nextUrl = new URL(location, currentUrl);
+      currentUrl = await validateExternalHttpUrl(nextUrl.toString());
+      continue;
+    }
+
+    return { response, finalUrl: currentUrl };
+  }
+
+  throw new Error("Too many redirects while fetching URL.");
+}
+
+async function readResponseBufferWithLimit(response: globalThis.Response, maxBytes: number): Promise<Buffer> {
+  const contentLengthHeader = response.headers.get("content-length");
+  if (contentLengthHeader) {
+    const contentLength = parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      throw new Error(`Remote file exceeds maximum allowed size of ${Math.round(maxBytes / (1024 * 1024))}MB.`);
+    }
+  }
+
+  if (!response.body) {
+    const buf = Buffer.from(await response.arrayBuffer());
+    if (buf.length > maxBytes) {
+      throw new Error(`Remote file exceeds maximum allowed size of ${Math.round(maxBytes / (1024 * 1024))}MB.`);
+    }
+    return buf;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Remote file exceeds maximum allowed size of ${Math.round(maxBytes / (1024 * 1024))}MB.`);
+      }
+      chunks.push(Buffer.from(value));
+    }
+  }
+
+  return Buffer.concat(chunks, totalBytes);
+}
+
+const MAX_PROXY_FILE_BYTES = 50 * 1024 * 1024;
+const MAX_WEBPAGE_HTML_BYTES = 10 * 1024 * 1024;
+
+// Endpoint: Proxy binary files (PDF, ePub) with streaming and size guard
 app.get("/api/proxy-file", async (req, res) => {
   try {
     const targetUrl = req.query.url;
@@ -546,31 +734,31 @@ app.get("/api/proxy-file", async (req, res) => {
       return res.status(400).send("A valid URL parameter is required.");
     }
 
-    let parsedUrl: URL;
+    let validatedUrl: URL;
     try {
-      parsedUrl = new URL(targetUrl.startsWith("http") ? targetUrl : `https://${targetUrl}`);
-    } catch {
-      return res.status(400).send("Invalid URL format.");
+      validatedUrl = await validateExternalHttpUrl(targetUrl);
+    } catch (err: any) {
+      return res.status(400).send(err.message || "Invalid or unsupported URL.");
     }
 
-    const fileRes = await fetch(parsedUrl.toString(), {
-      headers: {
+    const { response: fileRes } = await fetchExternalWithSafeRedirects(
+      validatedUrl,
+      {
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 VoxRead/1.0",
         Accept: "*/*",
       },
-      signal: AbortSignal.timeout(60000),
-    });
+      60000
+    );
 
     if (!fileRes.ok) {
       return res.status(fileRes.status).send(`Failed to fetch file: ${fileRes.statusText}`);
     }
 
+    const buffer = await readResponseBufferWithLimit(fileRes, MAX_PROXY_FILE_BYTES);
     const contentType = fileRes.headers.get("content-type") || "application/octet-stream";
     res.setHeader("Content-Type", contentType);
-    res.setHeader("Access-Control-Allow-Origin", "*");
-
-    const buffer = Buffer.from(await fileRes.arrayBuffer());
+    res.setHeader("X-Content-Type-Options", "nosniff");
     return res.send(buffer);
   } catch (err: any) {
     console.error("Proxy file error:", err);
@@ -581,26 +769,27 @@ app.get("/api/proxy-file", async (req, res) => {
 // Endpoint: Extract article content from a webpage URL or download PDF/ePub files
 app.post("/api/extract-webpage", async (req, res) => {
   try {
-    const { url } = req.body;
-    if (!url || typeof url !== "string") {
+    const { url } = req.body || {};
+    if (!url || typeof url !== "string" || !url.trim()) {
       return res.status(400).json({ error: "A valid URL is required." });
     }
 
-    let parsedUrl: URL;
+    let validatedUrl: URL;
     try {
-      parsedUrl = new URL(url.startsWith("http") ? url : `https://${url}`);
-    } catch {
-      return res.status(400).json({ error: "Invalid URL format." });
+      validatedUrl = await validateExternalHttpUrl(url);
+    } catch (err: any) {
+      return res.status(400).json({ error: err.message || "Invalid or unsupported URL." });
     }
 
-    const response = await fetch(parsedUrl.toString(), {
-      headers: {
+    const { response, finalUrl: parsedUrl } = await fetchExternalWithSafeRedirects(
+      validatedUrl,
+      {
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 VoxRead/1.0",
         Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,application/epub+zip,*/*;q=0.8",
       },
-      signal: AbortSignal.timeout(35000),
-    });
+      35000
+    );
 
     if (!response.ok) {
       return res.status(response.status).json({
@@ -626,19 +815,28 @@ app.post("/api/extract-webpage", async (req, res) => {
       if (disposition) {
         const match = disposition.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i);
         if (match?.[1]) {
-          fileName = decodeURIComponent(match[1]);
+          try {
+            fileName = path.basename(decodeURIComponent(match[1]));
+          } catch {
+            fileName = path.basename(match[1]);
+          }
         }
       }
       if (!fileName) {
         const segments = parsedUrl.pathname.split("/").filter(Boolean);
-        fileName = segments.pop() || (isPdf ? "document.pdf" : "book.epub");
+        const rawSegment = segments.pop() || (isPdf ? "document.pdf" : "book.epub");
+        try {
+          fileName = path.basename(decodeURIComponent(rawSegment));
+        } catch {
+          fileName = path.basename(rawSegment);
+        }
       }
+      fileName = fileName.replace(/[\x00-\x1f\x7f]/g, "").trim() || (isPdf ? "document.pdf" : "book.epub");
       if (!fileName.toLowerCase().endsWith(isPdf ? ".pdf" : ".epub")) {
         fileName += isPdf ? ".pdf" : ".epub";
       }
 
-      const arrayBuffer = await response.arrayBuffer();
-      const buffer = Buffer.from(arrayBuffer);
+      const buffer = await readResponseBufferWithLimit(response, MAX_PROXY_FILE_BYTES);
       const proxyDownloadUrl = `/api/proxy-file?url=${encodeURIComponent(parsedUrl.toString())}`;
 
       let base64: string | undefined = undefined;
@@ -660,7 +858,8 @@ app.post("/api/extract-webpage", async (req, res) => {
       });
     }
 
-    const html = await response.text();
+    const htmlBuffer = await readResponseBufferWithLimit(response, MAX_WEBPAGE_HTML_BYTES);
+    const html = htmlBuffer.toString("utf-8");
 
     // Extract title
     let title = "";
@@ -711,7 +910,11 @@ app.post("/api/extract-webpage", async (req, res) => {
       const href = hrefMatch[1];
       let absLinkUrl: string;
       try {
-        absLinkUrl = new URL(href, parsedUrl).toString();
+        const resolvedLink = new URL(href, parsedUrl);
+        if (resolvedLink.protocol !== "http:" && resolvedLink.protocol !== "https:") {
+          continue;
+        }
+        absLinkUrl = resolvedLink.toString();
       } catch {
         continue;
       }
@@ -787,16 +990,16 @@ app.post("/api/extract-webpage", async (req, res) => {
       };
     }
 
-    // Strip scripts, styles, svg, forms, navigation, footer, headers
+    // Strip scripts, styles, svg, forms, navigation, footer, headers with linear lazy patterns
     let cleanHtml = html
-      .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
-      .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, "")
-      .replace(/<svg\b[^<]*(?:(?!<\/svg>)<[^<]*)*<\/svg>/gi, "")
-      .replace(/<form\b[^<]*(?:(?!<\/form>)<[^<]*)*<\/form>/gi, "")
-      .replace(/<nav\b[^<]*(?:(?!<\/nav>)<[^<]*)*<\/nav>/gi, "")
-      .replace(/<header\b[^<]*(?:(?!<\/header>)<[^<]*)*<\/header>/gi, "")
-      .replace(/<footer\b[^<]*(?:(?!<\/footer>)<[^<]*)*<\/footer>/gi, "")
-      .replace(/<aside\b[^<]*(?:(?!<\/aside>)<[^<]*)*<\/aside>/gi, "");
+      .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
+      .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
+      .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, "")
+      .replace(/<form\b[^>]*>[\s\S]*?<\/form>/gi, "")
+      .replace(/<nav\b[^>]*>[\s\S]*?<\/nav>/gi, "")
+      .replace(/<header\b[^>]*>[\s\S]*?<\/header>/gi, "")
+      .replace(/<footer\b[^>]*>[\s\S]*?<\/footer>/gi, "")
+      .replace(/<aside\b[^>]*>[\s\S]*?<\/aside>/gi, "");
 
     // Extract readable paragraphs and heading elements
     const blockRegex = /<(p|h1|h2|h3|h4|blockquote|li)[^>]*>(.*?)<\/\1>/gis;
@@ -829,7 +1032,11 @@ app.post("/api/extract-webpage", async (req, res) => {
             return ` ${emailText} `;
           }
 
-          const absUrl = new URL(href, parsedUrl).toString();
+          const resolvedAbs = new URL(href, parsedUrl);
+          if (resolvedAbs.protocol !== "http:" && resolvedAbs.protocol !== "https:") {
+            return anchorHtml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+          }
+          const absUrl = resolvedAbs.toString();
           let cleanAnchor = anchorHtml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
           // Remove anchor symbols like ¶, §, #
           cleanAnchor = cleanAnchor.replace(/[¶§#]/g, "").trim();

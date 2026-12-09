@@ -59,7 +59,32 @@ export const VoiceSettingsModal: React.FC<VoiceSettingsModalProps> = ({
   const [showApiKeys, setShowApiKeys] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
 
-  // Populate browser speech synthesis voices
+  const previewAudioRef = React.useRef<HTMLAudioElement | null>(null);
+
+  const stopPreview = React.useCallback(() => {
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current.currentTime = 0;
+      previewAudioRef.current.src = '';
+      previewAudioRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    setIsPreviewing(false);
+  }, []);
+
+  // Stop audition preview if modal closes or unmounts
+  useEffect(() => {
+    if (!isOpen) {
+      stopPreview();
+    }
+    return () => {
+      stopPreview();
+    };
+  }, [isOpen, stopPreview]);
+
+  // Populate browser speech synthesis voices safely without overwriting shared listeners
   useEffect(() => {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       const updateVoices = () => {
@@ -73,7 +98,10 @@ export const VoiceSettingsModal: React.FC<VoiceSettingsModalProps> = ({
       };
 
       updateVoices();
-      window.speechSynthesis.onvoiceschanged = updateVoices;
+      window.speechSynthesis.addEventListener?.('voiceschanged', updateVoices);
+      return () => {
+        window.speechSynthesis.removeEventListener?.('voiceschanged', updateVoices);
+      };
     }
   }, []);
 
@@ -145,19 +173,19 @@ export const VoiceSettingsModal: React.FC<VoiceSettingsModalProps> = ({
       } else if (settings.engine === 'openai') {
         endpoint = '/api/tts/openai';
         body.voice = settings.openAIVoice || 'alloy';
-        if (settings.customOpenAIKey) {
-          headers['x-openai-key'] = settings.customOpenAIKey;
+        if (settings.customOpenAIKey?.trim()) {
+          headers['x-openai-key'] = settings.customOpenAIKey.trim();
         }
       } else if (settings.engine === 'elevenlabs') {
         endpoint = '/api/tts/elevenlabs';
         body.voiceId = settings.elevenLabsVoiceId || '21m00Tcm4TlvDq8ikWAM';
-        if (settings.customElevenLabsKey) {
-          headers['x-elevenlabs-key'] = settings.customElevenLabsKey;
+        if (settings.customElevenLabsKey?.trim()) {
+          headers['x-elevenlabs-key'] = settings.customElevenLabsKey.trim();
         }
       } else {
         body.voice = settings.geminiVoice;
-        if (settings.customGeminiKey) {
-          headers['x-gemini-key'] = settings.customGeminiKey;
+        if (settings.customGeminiKey?.trim()) {
+          headers['x-gemini-key'] = settings.customGeminiKey.trim();
         }
       }
 
@@ -172,9 +200,16 @@ export const VoiceSettingsModal: React.FC<VoiceSettingsModalProps> = ({
         if (data.audioBase64) {
           const mime = data.mimeType || (settings.engine === 'gemini' ? 'audio/wav' : 'audio/mp3');
           const audio = new Audio(`data:${mime};base64,${data.audioBase64}`);
+          previewAudioRef.current = audio;
           audio.playbackRate = settings.rate;
-          audio.onended = () => setIsPreviewing(false);
-          audio.onerror = () => setIsPreviewing(false);
+          audio.onended = () => {
+            if (previewAudioRef.current === audio) previewAudioRef.current = null;
+            setIsPreviewing(false);
+          };
+          audio.onerror = () => {
+            if (previewAudioRef.current === audio) previewAudioRef.current = null;
+            setIsPreviewing(false);
+          };
           await audio.play();
           return;
         }

@@ -87,15 +87,9 @@ export function decodeHtmlAndNormalizeQuotes(text: string): string {
     }
   });
 
-  // 7. PDF and TeX math font encoding artifacts (equals, parentheses, plus, negation, arrows)
+  // 7. Common LaTeX shorthand normalization for spoken/readable text (safe across all document types)
   s = s
-    .replace(/¼/g, '=')
-    .replace(/ð/g, '(')
-    .replace(/Þ/g, ')')
-    .replace(/þ/g, '+')
     .replace(/\u0002/g, '·')
-    .replace(/¨/g, '¯')
-    .replace(/\b([A-Za-z0-9)])\s+!\s+([A-Za-z0-9(¬~])/g, '$1 → $2')
     .replace(/2\s*\^\s*n\b/g, '2ⁿ')
     .replace(/2\s*n\s+(?=possible\s+tuples)/gi, '2ⁿ ')
     .replace(/\bv\s*_\s*1\b|\bv\s+1\b(?=\s*\.\.\.|\s*\.\s*\.\s*\.)/gi, 'v₁')
@@ -202,7 +196,10 @@ export function tokenizeWords(
     let isItalic = defaultFormatting?.isItalic ?? false;
     let isCode = defaultFormatting?.isCode ?? false;
     let isStrikethrough = defaultFormatting?.isStrikethrough ?? false;
-    let linkUrl = defaultFormatting?.linkUrl;
+    let linkUrl =
+      defaultFormatting?.linkUrl && isSafeHttpUrl(defaultFormatting.linkUrl)
+        ? defaultFormatting.linkUrl
+        : undefined;
     let displayWord = rawWord.replace(/[\u2029\f¶\u00B6\uFEFF]/g, '');
     if (!displayWord) continue;
 
@@ -210,7 +207,7 @@ export function tokenizeWords(
     const mdLinkMatch = rawWord.match(/^\[([^\]]+)\]\(([^\s)]+)\)$/);
     if (mdLinkMatch) {
       displayWord = mdLinkMatch[1];
-      linkUrl = mdLinkMatch[2];
+      linkUrl = isSafeHttpUrl(mdLinkMatch[2]) ? mdLinkMatch[2] : undefined;
       cleanWord = displayWord.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
     } else {
       // Check inline code: `code`
@@ -1235,8 +1232,21 @@ export function createDocumentFromParagraphs(
 }
 
 /**
+ * Validates that a link URL uses safe HTTP/HTTPS schemes (never javascript:, data:, vbscript:, file:, etc.).
+ */
+export function isSafeHttpUrl(rawUrl: string): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Detects if a word token represents an external hyperlink (Markdown [text](url) or absolute URL).
- * If the link is an internal hyperlink (#hash or pointing to currentDocUrl#hash), it is discarded.
+ * If the link is an internal hyperlink (#hash or pointing to currentDocUrl#hash) or unsafe scheme, it is discarded.
  * Returns the url and clean display label if found.
  */
 export function extractLinkFromToken(
@@ -1253,6 +1263,7 @@ export function extractLinkFromToken(
   const isExcluded = (url: string): boolean => {
     if (/^mailto:/i.test(url)) return true;
     if (url.startsWith('#')) return true;
+    if (!isSafeHttpUrl(url)) return true;
     if (currentDocUrl && url.includes('#')) {
       const docBase = currentDocUrl.split('#')[0].replace(/\/$/, '');
       const urlBase = url.split('#')[0].replace(/\/$/, '');
@@ -1266,7 +1277,7 @@ export function extractLinkFromToken(
   if (mdMatch) {
     const url = mdMatch[2];
     if (isExcluded(url)) {
-      return null; // DISCARD INTERNAL OR MAILTO HYPERLINK
+      return null; // DISCARD INTERNAL, UNSAFE, OR MAILTO HYPERLINK
     }
     return {
       displayText: mdMatch[1],

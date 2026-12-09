@@ -38,7 +38,7 @@ export function latexToSpokenText(latex: string): string {
   s = s.replace(/\\frac\s*([a-zA-Z0-9])\s*([a-zA-Z0-9])/g, '$1 over $2');
 
   // Square roots and n-th roots
-  s = s.replace(/\\sqrt\[([^{}]+)\]\{([^{}]+)\}/g, '$1-th root of $2');
+  s = s.replace(/\\sqrt\[([^{}]+)\]\{([^{}]+)\}/g, '$1th root of $2');
   s = s.replace(/\\sqrt\{([^{}]+)\}/g, 'square root of $1');
   s = s.replace(/\\sqrt\s*([a-zA-Z0-9])/g, 'square root of $1');
 

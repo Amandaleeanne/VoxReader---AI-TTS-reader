@@ -147,7 +147,8 @@ export class TTSController {
   private preloadedIndex: number | null = null;
   private isPreloadPending: boolean = false;
 
-  // Audio cache to save tokens and eliminate repeat fetch delays
+  // Bounded LRU audio cache to eliminate repeat fetch delays without unbounded memory growth
+  private static readonly MAX_AUDIO_CACHE_ENTRIES = 50;
   private audioCache = new Map<string, string>();
   private inFlightFetches = new Map<string, Promise<string>>();
   private activeAbortController: AbortController | null = null;
@@ -155,6 +156,29 @@ export class TTSController {
   private wordTimings: { wordIndex: number; startTime: number; endTime: number }[] = [];
   private timeUpdateAnimFrame: number | null = null;
   private isTransitioning: boolean = false;
+
+  private getCachedAudioUrl(key: string): string | undefined {
+    const existing = this.audioCache.get(key);
+    if (existing !== undefined) {
+      // Refresh LRU recency
+      this.audioCache.delete(key);
+      this.audioCache.set(key, existing);
+    }
+    return existing;
+  }
+
+  private setCachedAudioUrl(key: string, url: string) {
+    if (this.audioCache.has(key)) {
+      this.audioCache.delete(key);
+    }
+    this.audioCache.set(key, url);
+    if (this.audioCache.size > TTSController.MAX_AUDIO_CACHE_ENTRIES) {
+      const oldestKey = this.audioCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.audioCache.delete(oldestKey);
+      }
+    }
+  }
 
   constructor(settings: VoiceSettings, callbacks: TTSCallbacks = {}) {
     this.settings = settings;
@@ -318,12 +342,14 @@ export class TTSController {
     this.currentUtterance = null;
 
     if (this.primaryAudio) {
+      this.primaryAudio.onloadedmetadata = null;
       this.primaryAudio.pause();
       this.primaryAudio.currentTime = 0;
       this.primaryAudio.removeAttribute('src');
       this.primaryAudio.load();
     }
     if (this.secondaryAudio) {
+      this.secondaryAudio.onloadedmetadata = null;
       this.secondaryAudio.pause();
       this.secondaryAudio.currentTime = 0;
       this.secondaryAudio.removeAttribute('src');
@@ -344,8 +370,8 @@ export class TTSController {
     const sentence = this.sentences[index];
     if (!sentence || !this.isPlaying) return;
 
+    this.currentIndex = index;
     if (isManualJump) {
-      this.currentIndex = index;
       this.callbacks.onSentenceChange?.(index);
     }
 
@@ -431,7 +457,14 @@ export class TTSController {
     };
 
     utterance.onerror = (e) => {
-      if (e.error && e.error !== 'interrupted' && e.error !== 'canceled' && e.error !== 'not-allowed') {
+      if (e.error === 'not-allowed') {
+        this.isPlaying = false;
+        this.isBuffering = false;
+        this.notifyState();
+        this.callbacks.onError?.('Playback was paused by browser autoplay policy. Click Play to resume.');
+        return;
+      }
+      if (e.error && e.error !== 'interrupted' && e.error !== 'canceled') {
         console.warn('Speech synthesis notice:', e);
       }
     };
@@ -459,7 +492,7 @@ export class TTSController {
 
   private async fetchAudioUrl(sentence: SentenceItem): Promise<string> {
     const cacheKey = this.getCacheKey(sentence);
-    const cached = this.audioCache.get(cacheKey);
+    const cached = this.getCachedAudioUrl(cacheKey);
     if (cached) return cached;
 
     // Deduplicate concurrent fetch requests for the same sentence
@@ -483,7 +516,8 @@ export class TTSController {
     } else if (this.settings.engine === 'openai') {
       endpoint = '/api/tts/openai';
       body.voice = this.settings.openAIVoice || 'alloy';
-      body.speed = this.settings.rate;
+      // Generate at 1.0x speed so HTMLAudioElement.playbackRate handles speed adjustments uniformly without double-scaling
+      body.speed = 1.0;
       if (this.settings.customOpenAIKey) {
         headers['x-openai-key'] = this.settings.customOpenAIKey.trim();
       }
@@ -528,7 +562,7 @@ export class TTSController {
 
         const mime = data.mimeType || (this.settings.engine === 'gemini' ? 'audio/wav' : 'audio/mp3');
         const audioUrl = `data:${mime};base64,${data.audioBase64}`;
-        this.audioCache.set(cacheKey, audioUrl);
+        this.setCachedAudioUrl(cacheKey, audioUrl);
         return audioUrl;
       } catch (err: any) {
         if (err.name === 'AbortError' || signal.aborted || this.currentGenerationId !== currentGen) {
@@ -550,7 +584,7 @@ export class TTSController {
               const edgeData = await edgeRes.json();
               if (edgeData.audioBase64) {
                 const audioUrl = `data:audio/mp3;base64,${edgeData.audioBase64}`;
-                this.audioCache.set(cacheKey, audioUrl);
+                this.setCachedAudioUrl(cacheKey, audioUrl);
                 return audioUrl;
               }
             }
@@ -614,7 +648,9 @@ export class TTSController {
     } catch {
       // background preload error is non-fatal
     } finally {
-      this.isPreloadPending = false;
+      if (this.currentGenerationId === targetGen) {
+        this.isPreloadPending = false;
+      }
     }
   }
 
@@ -681,13 +717,14 @@ export class TTSController {
 
       try {
         await active.play();
+        if (!this.isPlaying || this.currentGenerationId !== currentGen) return;
         active.playbackRate = this.settings.rate;
 
         // Synchronize UI highlight with actual audio start
         this.currentIndex = index;
         this.callbacks.onSentenceChange?.(index);
 
-        this.startAudioWordTracking(sentence, active);
+        this.startAudioWordTracking(sentence, active, currentGen);
         this.triggerDynamicPrefetch(index);
         return;
       } catch (err: any) {
@@ -703,7 +740,7 @@ export class TTSController {
     // Otherwise, fetch / retrieve from cache
     let audioUrl: string;
     const cacheKey = this.getCacheKey(sentence);
-    const cached = this.audioCache.get(cacheKey);
+    const cached = this.getCachedAudioUrl(cacheKey);
 
     if (cached) {
       audioUrl = cached;
@@ -750,13 +787,14 @@ export class TTSController {
 
     try {
       await active.play();
+      if (!this.isPlaying || this.currentGenerationId !== currentGen) return;
       active.playbackRate = this.settings.rate;
 
       // Synchronize UI highlight with actual audio start
       this.currentIndex = index;
       this.callbacks.onSentenceChange?.(index);
 
-      this.startAudioWordTracking(sentence, active);
+      this.startAudioWordTracking(sentence, active, currentGen);
       // Dynamically pre-fetch lookahead sentences based on playback speed
       this.triggerDynamicPrefetch(index);
     } catch (e: any) {
@@ -816,11 +854,18 @@ export class TTSController {
     }
   }
 
-  private startAudioWordTracking(sentence: SentenceItem, audio: HTMLAudioElement) {
+  private startAudioWordTracking(sentence: SentenceItem, audio: HTMLAudioElement, targetGen: number) {
+    audio.onloadedmetadata = null;
+    if (this.timeUpdateAnimFrame) {
+      cancelAnimationFrame(this.timeUpdateAnimFrame);
+      this.timeUpdateAnimFrame = null;
+    }
+
     const onLoadedMetadata = () => {
+      if (!this.isPlaying || this.currentGenerationId !== targetGen) return;
       const duration = audio.duration || 1;
       this.wordTimings = calculateWordTimings(sentence.words, duration, this.settings.rate);
-      this.trackAudioWordFrame(sentence, audio);
+      this.trackAudioWordFrame(sentence, audio, targetGen);
     };
 
     if (audio.duration && !isNaN(audio.duration)) {
@@ -830,8 +875,8 @@ export class TTSController {
     }
   }
 
-  private trackAudioWordFrame(sentence: SentenceItem, audio: HTMLAudioElement) {
-    if (!this.isPlaying || audio.paused) return;
+  private trackAudioWordFrame(sentence: SentenceItem, audio: HTMLAudioElement, targetGen: number) {
+    if (!this.isPlaying || audio.paused || this.currentGenerationId !== targetGen) return;
 
     // Perceptual audio-visual alignment:
     // A micro lead-in of ~20ms compensates for display frame delivery and eye tracking saccades,
@@ -872,8 +917,11 @@ export class TTSController {
       );
     }
 
+    if (this.timeUpdateAnimFrame) {
+      cancelAnimationFrame(this.timeUpdateAnimFrame);
+    }
     this.timeUpdateAnimFrame = requestAnimationFrame(() =>
-      this.trackAudioWordFrame(sentence, audio)
+      this.trackAudioWordFrame(sentence, audio, targetGen)
     );
   }
 

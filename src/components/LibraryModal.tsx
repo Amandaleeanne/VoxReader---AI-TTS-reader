@@ -39,6 +39,15 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
   const [filterFavorites, setFilterFavorites] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [importMessage, setImportMessage] = useState<string | null>(null);
+  const deleteTimerRef = React.useRef<number | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (deleteTimerRef.current !== null) {
+        window.clearTimeout(deleteTimerRef.current);
+      }
+    };
+  }, []);
 
   if (!isOpen) return null;
 
@@ -74,8 +83,14 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
         onArticlesChange(reloaded);
       }
     } else {
+      if (deleteTimerRef.current !== null) {
+        window.clearTimeout(deleteTimerRef.current);
+      }
       setDeletingId(id);
-      setTimeout(() => setDeletingId((curr) => (curr === id ? null : curr)), 4000);
+      deleteTimerRef.current = window.setTimeout(() => {
+        deleteTimerRef.current = null;
+        setDeletingId((curr) => (curr === id ? null : curr));
+      }, 4000);
     }
   };
 
@@ -95,6 +110,8 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
   // Import Library
   const handleImport = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    // Reset input so selecting the same backup file again still fires onChange
+    e.target.value = '';
     if (!file) return;
 
     setImportMessage(null);
@@ -113,10 +130,15 @@ export const LibraryModal: React.FC<LibraryModalProps> = ({
           const reloaded = await getAllArticlesFromStorage();
           onArticlesChange(reloaded);
           setImportMessage(`Imported ${importedCount} articles successfully.`);
+        } else {
+          setImportMessage('Backup file must contain an array of articles.');
         }
-      } catch (err) {
+      } catch {
         setImportMessage('Invalid library backup file format.');
       }
+    };
+    reader.onerror = () => {
+      setImportMessage('Could not read the selected backup file.');
     };
     reader.readAsText(file);
   };

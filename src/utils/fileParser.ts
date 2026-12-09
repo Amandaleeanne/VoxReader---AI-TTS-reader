@@ -8,6 +8,7 @@ import {
   protectNonSentencePeriods,
   unprotectPeriods,
   reconcileBrokenParagraphs,
+  isSafeHttpUrl,
 } from './textParser';
 import { ArticleDocument, ParagraphItem, SentenceItem, DocumentMetadataDetails, WordToken, TocItem } from '../types';
 import {
@@ -441,7 +442,7 @@ export async function parsePdfFile(file: File): Promise<ParsedFileResult> {
 
           if (li < currentParagraphLines.length - 1 && /[a-zA-Z]-\s*$/.test(lText)) {
             const nextL = currentParagraphLines[li + 1].text;
-            const nextMatch = nextL.match(/^([a-zA-Z]+)(.*)$/);
+            const nextMatch = nextL.match(/^([a-zA-Z]+[.,;:!?"'”’)\]]*)([\s\S]*)$/);
             if (nextMatch) {
               const stem = lText.replace(/-\s*$/, '');
               repairedLineTexts.push(stem + nextMatch[1]);
@@ -936,7 +937,13 @@ function extractStyledTokensFromEpubElement(element: Element): WordToken[] {
           tag === 'del' ||
           tag === 'strike',
         linkUrl:
-          activeStyles.linkUrl || (tag === 'a' ? el.getAttribute('href') || undefined : undefined),
+          activeStyles.linkUrl ||
+          (tag === 'a'
+            ? (() => {
+                const href = el.getAttribute('href');
+                return href && isSafeHttpUrl(href) ? href : undefined;
+              })()
+            : undefined),
       };
       for (let i = 0; i < el.childNodes.length; i++) {
         traverse(el.childNodes[i], nextStyles);
@@ -1019,26 +1026,57 @@ export async function parseEpubFile(file: File): Promise<ParsedFileResult> {
       bookLanguage = langMatch[1].replace(/<[^>]+>/g, '').trim();
     }
 
-    // Manifest items
+    // Manifest items (attribute-order agnostic via DOMParser + regex fallback)
     const manifestItems: Record<string, string> = {};
-    const itemRegex = /<item\s+[^>]*id=["']([^"']+)["'][^>]*href=["']([^"']+)["'][^>]*media-type=["']([^"']+)["'][^>]*\/?>/gi;
-    let itemMatch;
-    while ((itemMatch = itemRegex.exec(opfXml)) !== null) {
-      const id = itemMatch[1];
-      const href = itemMatch[2];
-      const mediaType = itemMatch[3];
-      if (mediaType.includes('xhtml') || mediaType.includes('html')) {
-        manifestItems[id] = opfDir + href;
+    let parsedSpine = false;
+    try {
+      const opfDoc = new DOMParser().parseFromString(opfXml, 'application/xml');
+      if (!opfDoc.querySelector('parsererror')) {
+        const items = Array.from(opfDoc.getElementsByTagNameNS('*', 'item'));
+        const itemElements = items.length > 0 ? items : Array.from(opfDoc.getElementsByTagName('item'));
+        for (const el of itemElements) {
+          const id = el.getAttribute('id') || '';
+          const href = el.getAttribute('href') || '';
+          const mediaType = (el.getAttribute('media-type') || '').toLowerCase();
+          if (id && href && (mediaType.includes('xhtml') || mediaType.includes('html'))) {
+            manifestItems[id] = opfDir + href;
+          }
+        }
+
+        const itemrefs = Array.from(opfDoc.getElementsByTagNameNS('*', 'itemref'));
+        const spineElements = itemrefs.length > 0 ? itemrefs : Array.from(opfDoc.getElementsByTagName('itemref'));
+        for (const el of spineElements) {
+          const idref = el.getAttribute('idref') || '';
+          if (idref && manifestItems[idref]) {
+            htmlFilePaths.push(manifestItems[idref]);
+          }
+        }
+        parsedSpine = htmlFilePaths.length > 0;
       }
+    } catch {
+      // Fallback to attribute-order-agnostic tag parsing below
     }
 
-    // Spine reading order
-    const spineRegex = /<itemref\s+[^>]*idref=["']([^"']+)["'][^>]*\/?>/gi;
-    let spineMatch;
-    while ((spineMatch = spineRegex.exec(opfXml)) !== null) {
-      const idref = spineMatch[1];
-      if (manifestItems[idref]) {
-        htmlFilePaths.push(manifestItems[idref]);
+    if (!parsedSpine) {
+      const itemTagRegex = /<item\b([^>]*)\/?>/gi;
+      let itemMatch: RegExpExecArray | null;
+      while ((itemMatch = itemTagRegex.exec(opfXml)) !== null) {
+        const attrs = itemMatch[1];
+        const id = attrs.match(/\bid=["']([^"']+)["']/i)?.[1];
+        const href = attrs.match(/\bhref=["']([^"']+)["']/i)?.[1];
+        const mediaType = attrs.match(/\bmedia-type=["']([^"']+)["']/i)?.[1]?.toLowerCase() || '';
+        if (id && href && (mediaType.includes('xhtml') || mediaType.includes('html'))) {
+          manifestItems[id] = opfDir + href;
+        }
+      }
+
+      const spineRegex = /<itemref\b[^>]*\bidref=["']([^"']+)["'][^>]*\/?>/gi;
+      let spineMatch: RegExpExecArray | null;
+      while ((spineMatch = spineRegex.exec(opfXml)) !== null) {
+        const idref = spineMatch[1];
+        if (manifestItems[idref]) {
+          htmlFilePaths.push(manifestItems[idref]);
+        }
       }
     }
   }
@@ -1058,8 +1096,14 @@ export async function parseEpubFile(file: File): Promise<ParsedFileResult> {
 
   for (let chapterIdx = 0; chapterIdx < htmlFilePaths.length; chapterIdx++) {
     const rawPath = htmlFilePaths[chapterIdx];
-    const cleanPath = decodeURIComponent(rawPath.replace(/^\//, ''));
-    const docFile = zip.file(cleanPath) || zip.file(rawPath);
+    const strippedPath = rawPath.replace(/^\//, '');
+    let cleanPath = strippedPath;
+    try {
+      cleanPath = decodeURIComponent(strippedPath);
+    } catch {
+      cleanPath = strippedPath;
+    }
+    const docFile = zip.file(cleanPath) || zip.file(strippedPath) || zip.file(rawPath);
     if (!docFile) continue;
 
     const htmlContent = await docFile.async('text');

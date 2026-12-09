@@ -167,8 +167,11 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   };
 
   const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files[0]) {
-      handleFile(e.target.files[0]);
+    const selectedFile = e.target.files?.[0];
+    // Reset input value so re-selecting the same file after cancel still triggers onChange
+    e.target.value = '';
+    if (selectedFile) {
+      handleFile(selectedFile);
     }
   };
 
